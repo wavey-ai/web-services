@@ -21,6 +21,37 @@ use xmpegts::ts::TsMuxer;
 use crate::ChunkStream;
 
 pub const AUDIO_EPOCH_SUBSCRIPTION: &[u8] = b"WAVEY-AUDIO-EPOCH/1";
+const RAW_TS_DATAGRAM_CHUNK_BYTES: usize = 188 * 6;
+
+fn two_segment_path(path: &str) -> Option<(&str, &str)> {
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    let first = segments.next()?;
+    let second = segments.next()?;
+    segments.next().is_none().then_some((first, second))
+}
+
+fn ring_capacity(chunk_cache: &ChunkCache) -> usize {
+    chunk_cache
+        .options
+        .max_segments
+        .max(1)
+        .saturating_mul(chunk_cache.options.max_parts_per_segment.max(1))
+}
+
+fn advance_past_eviction(
+    stream: ChunkStream,
+    chunk_cache: &ChunkCache,
+    next: &mut usize,
+) -> Option<usize> {
+    let latest = stream.last(chunk_cache)?;
+    if latest >= *next && latest.saturating_sub(*next) >= ring_capacity(chunk_cache) {
+        let skipped = latest.saturating_sub(*next);
+        *next = latest;
+        Some(skipped)
+    } else {
+        None
+    }
+}
 
 /// Fans out already encoded multichannel audio epochs. Lagging sessions skip
 /// stale packets instead of increasing playout latency.
@@ -121,10 +152,17 @@ impl StreamingHandler for TailStreamHandler {
         );
 
         if request.mode == TailMode::OnePart {
-            if let Some((data, _)) = stream
-                .get_with_timeout(&self.chunk_cache, next, Duration::from_secs(30))
-                .await
-            {
+            let evicted = stream
+                .last(&self.chunk_cache)
+                .is_some_and(|latest| latest >= next && latest.saturating_sub(next) >= ring_capacity(&self.chunk_cache));
+            let fetched = if evicted {
+                stream.get(&self.chunk_cache, next).await
+            } else {
+                stream
+                    .get_with_timeout(&self.chunk_cache, next, Duration::from_secs(30))
+                    .await
+            };
+            if let Some((data, _)) = fetched {
                 let response = Response::builder()
                     .status(StatusCode::OK)
                     .header("Stream-Id", stream_id.to_string())
@@ -164,6 +202,14 @@ impl StreamingHandler for TailStreamHandler {
         writer.send_response(response).await?;
 
         loop {
+            if let Some(skipped) = advance_past_eviction(stream, &self.chunk_cache, &mut next) {
+                debug!(
+                    stream_id,
+                    skipped,
+                    jumped_to = next,
+                    "tail stream jumped past evicted ring window"
+                );
+            }
             if let Some((data, _)) = stream
                 .get_with_timeout(&self.chunk_cache, next, Duration::from_secs(3))
                 .await
@@ -182,14 +228,25 @@ impl StreamingHandler for TailStreamHandler {
                 if !stream.is_current(&self.chunk_cache) {
                     return Ok(());
                 }
+                if let Some(latest) = stream.last(&self.chunk_cache)
+                    && latest >= next
+                {
+                    debug!(
+                        stream_id,
+                        from = next,
+                        jumped_to = latest,
+                        "tail stream caught up after missing sequence"
+                    );
+                    next = latest;
+                    continue;
+                }
                 sleep(Duration::from_millis(5)).await;
             }
         }
     }
 
     fn is_streaming(&self, path: &str) -> bool {
-        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        parts.len() == 2 && parts[1] == "tail"
+        two_segment_path(path).is_some_and(|(_, second)| second == "tail")
     }
 }
 
@@ -378,18 +435,61 @@ async fn handle_raw_ts_transport_session(
     );
 
     loop {
-        if let Some((data, _seq)) = stream
-            .get_with_timeout(&chunk_cache, next, Duration::from_secs(30))
-            .await
-        {
-            for chunk in data.chunks(188 * 6) {
-                if let Err(e) = sender.send_datagram(Bytes::copy_from_slice(chunk)) {
-                    error!("Failed to send raw TS datagram: {:?}", e);
-                    let io_err = std::io::Error::other(e.to_string());
-                    return Err(ServerError::Handler(Box::new(io_err)));
+        if let Some(skipped) = advance_past_eviction(stream, &chunk_cache, &mut next) {
+            debug!(
+                stream_id = stream_id_u64,
+                skipped,
+                jumped_to = next,
+                "WebTransport raw TS tail jumped past evicted ring window"
+            );
+        }
+        tokio::select! {
+            datagram = reader.read_datagram() => match datagram {
+                Ok(_) => {}
+                Err(error) => {
+                    debug!(
+                        stream_id = stream_id_u64,
+                        %error,
+                        "WebTransport raw TS session closed by peer"
+                    );
+                    return Ok(());
+                }
+            },
+            chunk = stream.get_with_timeout(&chunk_cache, next, Duration::from_secs(30)) => match chunk {
+                Some((data, _seq)) => {
+                    let mut offset = 0;
+                    while offset < data.len() {
+                        let end = (offset + RAW_TS_DATAGRAM_CHUNK_BYTES).min(data.len());
+                        if let Err(e) = sender.send_datagram(data.slice(offset..end)) {
+                            error!("Failed to send raw TS datagram: {:?}", e);
+                            let io_err = std::io::Error::other(e.to_string());
+                            return Err(ServerError::Handler(Box::new(io_err)));
+                        }
+                        offset = end;
+                    }
+                    next += 1;
+                }
+                None => {
+                    if !stream.is_current(&chunk_cache) {
+                        info!(
+                            stream_id = stream_id_u64,
+                            "WebTransport raw TS stream ended"
+                        );
+                        return Ok(());
+                    }
+                    if let Some(latest) = stream.last(&chunk_cache)
+                        && latest >= next
+                    {
+                        debug!(
+                            stream_id = stream_id_u64,
+                            from = next,
+                            jumped_to = latest,
+                            "WebTransport raw TS tail caught up after missing sequence"
+                        );
+                        next = latest;
+                    }
                 }
             }
-            next += 1;
         }
     }
 }
@@ -412,17 +512,11 @@ impl WebSocketHandler for TailWebSocketHandler {
         req: Request<()>,
         mut stream: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     ) -> HandlerResult<()> {
-        let parts: Vec<&str> = req
-            .uri()
-            .path()
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.len() != 2 || parts[1] != "ws" {
+        let Some((stream_id_str, "ws")) = two_segment_path(req.uri().path()) else {
             return Err(ServerError::Config("Invalid WebSocket path".into()));
-        }
+        };
 
-        let stream_id = parts[0]
+        let stream_id = stream_id_str
             .parse::<u64>()
             .map_err(|_| ServerError::Config("Invalid stream ID".into()))?;
 
@@ -431,6 +525,15 @@ impl WebSocketHandler for TailWebSocketHandler {
         let mut last = chunk_stream.last(&self.chunk_cache).unwrap_or(0);
 
         loop {
+            if let Some(skipped) = advance_past_eviction(chunk_stream, &self.chunk_cache, &mut last)
+            {
+                debug!(
+                    stream_id,
+                    skipped,
+                    jumped_to = last,
+                    "WebSocket tail jumped past evicted ring window"
+                );
+            }
             tokio::select! {
                 message = stream.next() => match message {
                     Some(Ok(Message::Close(_))) | None => break,
@@ -452,7 +555,19 @@ impl WebSocketHandler for TailWebSocketHandler {
                         last += 1;
                     }
                     None if !chunk_stream.is_current(&self.chunk_cache) => break,
-                    None => {}
+                    None => {
+                        if let Some(latest) = chunk_stream.last(&self.chunk_cache)
+                            && latest >= last
+                        {
+                            debug!(
+                                stream_id,
+                                from = last,
+                                jumped_to = latest,
+                                "WebSocket tail caught up after missing sequence"
+                            );
+                            last = latest;
+                        }
+                    }
                 }
             }
         }
@@ -461,7 +576,51 @@ impl WebSocketHandler for TailWebSocketHandler {
     }
 
     fn can_handle(&self, path: &str) -> bool {
-        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        parts.len() == 2 && parts[1] == "ws"
+        two_segment_path(path).is_some_and(|(_, second)| second == "ws")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use playlists::Options;
+
+    #[test]
+    fn zero_alloc_path_matching_handles_slashes() {
+        let cache = Arc::new(ChunkCache::new(Options::default()));
+        let tail = TailStreamHandler::new(Arc::clone(&cache));
+        let ws = TailWebSocketHandler::new(cache);
+
+        assert!(tail.is_streaming("/42/tail"));
+        assert!(tail.is_streaming("//42/tail/"));
+        assert!(!tail.is_streaming("/42/tail/extra"));
+        assert!(!tail.is_streaming("/tail"));
+
+        assert!(ws.can_handle("/42/ws"));
+        assert!(ws.can_handle("42/ws/"));
+        assert!(!ws.can_handle("/42/ws/extra"));
+        assert!(!ws.can_handle("/ws"));
+    }
+
+    #[tokio::test]
+    async fn slow_viewer_advances_past_evicted_ring_window() {
+        let options = Options {
+            max_segments: 1,
+            max_parts_per_segment: 4,
+            ..Options::default()
+        };
+        let cache = Arc::new(ChunkCache::new(options));
+        let handle = cache.resolve_or_create_stream(7).await;
+        for seq in 1..=10 {
+            cache
+                .add_for_handle(handle, seq, Bytes::from(format!("chunk-{seq}")))
+                .await
+                .unwrap();
+        }
+        let stream = ChunkStream::resolve(&cache, 7).unwrap();
+        let mut next = 1;
+        assert_eq!(advance_past_eviction(stream, &cache, &mut next), Some(9));
+        assert_eq!(next, 10);
+        assert_eq!(advance_past_eviction(stream, &cache, &mut next), None);
     }
 }

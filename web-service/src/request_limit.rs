@@ -6,35 +6,75 @@ use tokio::sync::Notify;
 use tokio::time::{timeout_at, Duration, Instant};
 use tracing::{debug, warn};
 
-/// Exact nonblocking limit for short-lived request work.
-///
-/// Alignment keeps the hot count away from the adjacent `Arc` reference counts.
 #[repr(align(64))]
 #[derive(Debug)]
-pub(crate) struct RequestLimiter {
-    active: AtomicUsize,
-    maximum: usize,
-    /// Signalled whenever a permit is returned, for callers waiting for one.
+struct CachePadded<T>(T);
+
+#[derive(Debug)]
+struct WaitState {
+    waiters: AtomicUsize,
+    /// Signalled whenever a permit is returned while at least one caller is waiting.
     released: Notify,
+}
+
+struct WaiterGuard<'a> {
+    waiters: &'a AtomicUsize,
+}
+
+impl<'a> WaiterGuard<'a> {
+    fn new(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self { waiters }
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.waiters.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Exact nonblocking limit for short-lived request work.
+///
+/// Padding separates the hot `active` counter from both the `Arc` reference
+/// counts and the cold waiter/notify state on distinct 64-byte cache lines.
+#[derive(Debug)]
+pub(crate) struct RequestLimiter {
+    maximum: usize,
+    active: CachePadded<AtomicUsize>,
+    wait_state: CachePadded<WaitState>,
 }
 
 impl RequestLimiter {
     pub(crate) fn new(maximum: usize) -> Self {
         Self {
-            active: AtomicUsize::new(0),
             maximum: maximum.max(1),
-            released: Notify::new(),
+            active: CachePadded(AtomicUsize::new(0)),
+            wait_state: CachePadded(WaitState {
+                waiters: AtomicUsize::new(0),
+                released: Notify::new(),
+            }),
         }
     }
 
     pub(crate) fn try_acquire_owned(self: Arc<Self>) -> Result<RequestPermit, Arc<Self>> {
-        let previous = self.active.fetch_add(1, Ordering::Relaxed);
+        self.try_acquire_owned_with_load_order(Ordering::Relaxed)
+    }
+
+    fn try_acquire_owned_with_load_order(
+        self: Arc<Self>,
+        load_order: Ordering,
+    ) -> Result<RequestPermit, Arc<Self>> {
+        if self.active.0.load(load_order) >= self.maximum {
+            return Err(self);
+        }
+        let previous = self.active.0.fetch_add(1, Ordering::AcqRel);
         if previous < self.maximum {
             Ok(RequestPermit {
                 limiter: Some(self),
             })
         } else {
-            self.active.fetch_sub(1, Ordering::Relaxed);
+            self.active.0.fetch_sub(1, Ordering::Relaxed);
             Err(self)
         }
     }
@@ -46,11 +86,14 @@ impl RequestLimiter {
         wait: Duration,
     ) -> Result<RequestPermit, Arc<Self>> {
         let deadline = Instant::now() + wait;
+        let _waiter = WaiterGuard::new(&self.wait_state.0.waiters);
         loop {
-            let released = self.released.notified();
+            let released = self.wait_state.0.released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            let limiter = match Arc::clone(&self).try_acquire_owned() {
+            let limiter = match Arc::clone(&self)
+                .try_acquire_owned_with_load_order(Ordering::SeqCst)
+            {
                 Ok(permit) => return Ok(permit),
                 Err(limiter) => limiter,
             };
@@ -62,7 +105,12 @@ impl RequestLimiter {
 
     #[cfg(test)]
     fn active(&self) -> usize {
-        self.active.load(Ordering::Relaxed)
+        self.active.0.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn waiters(&self) -> usize {
+        self.wait_state.0.waiters.load(Ordering::Relaxed)
     }
 }
 
@@ -135,9 +183,11 @@ impl Drop for RequestPermit {
         let Some(limiter) = self.limiter.take() else {
             return;
         };
-        let previous = limiter.active.fetch_sub(1, Ordering::Relaxed);
+        let previous = limiter.active.0.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(previous > 0, "request permit count underflowed");
-        limiter.released.notify_one();
+        if limiter.wait_state.0.waiters.load(Ordering::SeqCst) > 0 {
+            limiter.wait_state.0.released.notify_one();
+        }
     }
 }
 
@@ -211,5 +261,14 @@ mod tests {
         let permit = Arc::clone(&limiter).try_acquire_owned().unwrap();
         assert!(Arc::clone(&limiter).try_acquire_owned().is_err());
         drop(permit);
+    }
+
+    #[test]
+    fn active_and_wait_state_live_on_distinct_cache_lines() {
+        let limiter = RequestLimiter::new(4);
+        let active_addr = (&limiter.active as *const _) as usize;
+        let wait_addr = (&limiter.wait_state as *const _) as usize;
+        assert!(wait_addr.abs_diff(active_addr) >= 64);
+        assert_eq!(limiter.waiters(), 0);
     }
 }

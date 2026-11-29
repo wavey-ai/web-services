@@ -45,6 +45,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, info_span, trace, Instrument, Span};
 
 const H2_MAX_CONCURRENT_STREAMS: u32 = 256;
+const H2_INITIAL_STREAM_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
+const H2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_TCP_LISTEN_BACKLOG: usize = 1024;
+const MAX_TCP_LISTEN_BACKLOG: usize = 65_535;
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 static INSTALL_CRYPTO_PROVIDER: Once = Once::new();
 
@@ -129,13 +135,14 @@ impl Http2Server {
     ) -> ServerResult<()> {
         let addr = SocketAddr::new(self.config.bind_addr, self.config.port);
         let plain = plain_http(&self.config);
+        let max_connections = self.config.max_connections.max(1);
         let startup: ServerResult<_> = (|| {
             let tls_acceptor = if plain {
                 None
             } else {
                 Some(build_tls_acceptor(&self.config)?)
             };
-            let listener = bind_tcp_listener(addr)?;
+            let listener = bind_tcp_listener(addr, max_connections)?;
             Ok((tls_acceptor, listener))
         })();
         let (tls_acceptor, listener) = match startup {
@@ -150,7 +157,6 @@ impl Http2Server {
         if let Some(startup_tx) = startup_tx {
             let _ = startup_tx.send(Ok(()));
         }
-        let max_connections = self.config.max_connections.max(1);
         info!(
             max_connections,
             max_in_flight_requests = self.config.max_in_flight_requests,
@@ -380,7 +386,16 @@ impl Listener {
 
         if is_h2 {
             let mut builder = http2::Builder::new(TokioExecutor::new());
-            builder.max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+            // Hyper's `adaptive_window(true)` resets initial stream/connection windows
+            // back to 64 KiB, so explicit 2 MiB / 16 MiB windows are configured instead
+            // for full throughput from the first RTT without BDP ramp-up stalls.
+            builder
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+                .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW_BYTES)
+                .initial_connection_window_size(H2_INITIAL_CONNECTION_WINDOW_BYTES)
+                .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
+                .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT);
             let connection = builder.serve_connection(TokioIo::new(io), service);
             tokio::pin!(connection);
             let result = tokio::select! {
@@ -565,7 +580,7 @@ pub(crate) fn disable_nagle(stream: &TcpStream, peer: SocketAddr) {
     }
 }
 
-fn bind_tcp_listener(addr: SocketAddr) -> ServerResult<TcpListener> {
+fn bind_tcp_listener(addr: SocketAddr, max_connections: usize) -> ServerResult<TcpListener> {
     let socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
@@ -573,7 +588,11 @@ fn bind_tcp_listener(addr: SocketAddr) -> ServerResult<TcpListener> {
     .map_err(ServerError::Io)?;
     let _ = socket.set_reuseaddr(true);
     socket.bind(addr).map_err(ServerError::Io)?;
-    socket.listen(1024).map_err(ServerError::Io)
+    let backlog = u32::try_from(
+        max_connections.clamp(MIN_TCP_LISTEN_BACKLOG, MAX_TCP_LISTEN_BACKLOG),
+    )
+    .unwrap_or(MAX_TCP_LISTEN_BACKLOG as u32);
+    socket.listen(backlog).map_err(ServerError::Io)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -974,7 +993,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_connections_send_small_writes_at_once() {
-        let listener = bind_tcp_listener(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let listener = bind_tcp_listener(SocketAddr::from(([127, 0, 0, 1], 0)), 1024).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap());
         let (accepted, client) = tokio::join!(listener.accept(), client);
         let (stream, peer) = accepted.unwrap();

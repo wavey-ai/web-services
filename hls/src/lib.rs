@@ -3,13 +3,18 @@ use bytes::{Bytes, BytesMut};
 use flate2::read::GzDecoder;
 use http::{
     Method, Request, StatusCode,
-    header::{ACCEPT_ENCODING, ACCEPT_RANGES, RANGE, VARY},
+    header::{
+        ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, RANGE, VARY,
+    },
 };
 use playlists::chunk_cache::{ChunkCache, StreamHandle};
 use playlists::m3u8_cache::{M3u8Cache, M3u8StreamHandle};
 use std::borrow::Cow;
 use std::io::Read;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
 #[cfg(test)]
 use tokio::time::timeout;
 use tokio::time::{Duration, Instant, sleep, timeout_at};
@@ -27,6 +32,10 @@ const SEGMENT_AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(3);
 const PRIORITY_HEADER: &str = "priority";
 const PLAYLIST_PRIORITY: &str = "u=1, i";
 const MEDIA_PRIORITY: &str = "u=2";
+const LIVE_PLAYLIST_CACHE_CONTROL: &str = "no-cache";
+const IMMUTABLE_MEDIA_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const PLAYLIST_META_CACHE_SHARDS: usize = 16;
+const MAX_CACHED_PLAYLISTS_PER_SHARD: usize = 64;
 
 /// One chunk-cache address resolved for a request or subscription lifetime.
 ///
@@ -129,14 +138,42 @@ enum BlockingPlaylistReload {
 }
 
 enum SegmentResponse {
-    Found(Bytes),
+    Found {
+        body: Bytes,
+        immutable: bool,
+    },
+    Partial {
+        body: Bytes,
+        start: usize,
+        end: usize,
+        total_len: usize,
+        immutable: bool,
+    },
+    RangeNotSatisfiable {
+        total_len: usize,
+    },
     Status(StatusCode),
 }
 
 enum SegmentRead {
-    Found(Bytes),
+    Found {
+        parts: Vec<Bytes>,
+        total_len: usize,
+    },
+    TooShort,
     Missing(ChunkStream, usize),
     NotFound,
+}
+
+#[derive(Clone)]
+struct CachedPlaylistMeta {
+    generation: u64,
+    version: u64,
+    full_hash: u64,
+    part_target_seconds: Option<f64>,
+    preload_hint: Option<(usize, usize)>,
+    plain_bytes: Option<Bytes>,
+    delta_plain: Option<(u64, Bytes)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -250,12 +287,14 @@ impl Router for HlsRouter {
 pub struct HlsHandler {
     chunk_cache: Arc<ChunkCache>,
     m3u8_cache: Arc<M3u8Cache>,
+    playlist_meta_cache: [RwLock<HashMap<u64, CachedPlaylistMeta>>; PLAYLIST_META_CACHE_SHARDS],
 }
 impl HlsHandler {
     pub fn new(chunk_cache: Arc<ChunkCache>, m3u8_cache: Arc<M3u8Cache>) -> Self {
         Self {
             chunk_cache,
             m3u8_cache,
+            playlist_meta_cache: std::array::from_fn(|_| RwLock::new(HashMap::new())),
         }
     }
     fn detect_content_type(file: &str) -> Option<&'static str> {
@@ -274,6 +313,103 @@ impl HlsHandler {
 
     fn priority_header(value: &'static str) -> (Cow<'static, str>, Cow<'static, str>) {
         (Cow::Borrowed(PRIORITY_HEADER), Cow::Borrowed(value))
+    }
+
+    fn cache_control_header(value: &'static str) -> (Cow<'static, str>, Cow<'static, str>) {
+        (Cow::Borrowed(CACHE_CONTROL.as_str()), Cow::Borrowed(value))
+    }
+
+    fn playlist_meta_shard(&self, stream_id: u64) -> &RwLock<HashMap<u64, CachedPlaylistMeta>> {
+        &self.playlist_meta_cache[(stream_id as usize) % PLAYLIST_META_CACHE_SHARDS]
+    }
+
+    fn cached_playlist_meta(&self, handle: M3u8StreamHandle) -> Option<CachedPlaylistMeta> {
+        let version = self.m3u8_cache.version_for_handle(handle)?;
+        let sid = handle.stream_id();
+        let generation = handle.generation();
+        let shard = self.playlist_meta_shard(sid);
+
+        {
+            let guard = shard
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.get(&sid)
+                && entry.generation == generation
+                && entry.version == version
+            {
+                return Some(entry.clone());
+            }
+        }
+
+        let (playlist_gz, full_hash) = self.m3u8_cache.last_for_handle(handle).ok()??;
+        let decoded = Self::decompress_gzip_playlist_bytes(&playlist_gz).ok()?;
+        let (part_target_seconds, preload_hint) = match std::str::from_utf8(&decoded) {
+            Ok(playlist) => (
+                parse_part_target_seconds(playlist),
+                parse_preload_hint(playlist),
+            ),
+            Err(_) => (None, None),
+        };
+        let meta = CachedPlaylistMeta {
+            generation,
+            version,
+            full_hash,
+            part_target_seconds,
+            preload_hint,
+            plain_bytes: Some(Bytes::from(decoded)),
+            delta_plain: None,
+        };
+
+        let mut guard = shard
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_CACHED_PLAYLISTS_PER_SHARD && !guard.contains_key(&sid) {
+            guard.retain(|&cached_sid, cached| {
+                self.m3u8_cache
+                    .resolve_stream(cached_sid)
+                    .is_some_and(|resolved| resolved.generation() == cached.generation)
+            });
+            if guard.len() >= MAX_CACHED_PLAYLISTS_PER_SHARD {
+                guard.clear();
+            }
+        }
+        guard.insert(sid, meta.clone());
+        Some(meta)
+    }
+
+    fn plain_playlist_bytes(
+        &self,
+        handle: M3u8StreamHandle,
+        gzip_bytes: Bytes,
+        hash: u64,
+    ) -> HandlerResult<Bytes> {
+        if let Some(meta) = self.cached_playlist_meta(handle) {
+            if meta.full_hash == hash
+                && let Some(plain) = meta.plain_bytes
+            {
+                return Ok(plain);
+            }
+            if let Some((delta_hash, delta_bytes)) = meta.delta_plain
+                && delta_hash == hash
+            {
+                return Ok(delta_bytes);
+            }
+            let plain = Self::decompress_gzip_playlist(gzip_bytes)?;
+            let sid = handle.stream_id();
+            let shard = self.playlist_meta_shard(sid);
+            let mut guard = shard
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(&sid)
+                && entry.generation == meta.generation
+                && entry.version == meta.version
+                && entry.full_hash != hash
+            {
+                entry.delta_plain = Some((hash, plain.clone()));
+            }
+            return Ok(plain);
+        }
+        Self::decompress_gzip_playlist(gzip_bytes)
     }
     fn extract_id(s: &str) -> Option<usize> {
         let bytes = s.as_bytes();
@@ -338,7 +474,7 @@ impl HlsHandler {
         }
         let skip = Self::skip_requested(&qp);
 
-        let data = if let Some(msn) = qp.get("_HLS_msn") {
+        let blocking_request = if let Some(msn) = qp.get("_HLS_msn") {
             let Ok(msn) = msn.parse::<usize>() else {
                 debug!(
                     stream_id = id,
@@ -367,12 +503,20 @@ impl HlsHandler {
                 },
                 None => None,
             };
-            let Some(handle) = self.m3u8_cache.resolve_stream(id) else {
-                return Ok(HandlerResponse {
-                    status: StatusCode::NOT_FOUND,
-                    ..Default::default()
-                });
-            };
+            Some((msn, part))
+        } else {
+            None
+        };
+
+        let Some(handle) = self.m3u8_cache.resolve_stream(id) else {
+            debug!(stream_id = id, skip, "LL-HLS playlist response not found");
+            return Ok(HandlerResponse {
+                status: StatusCode::NOT_FOUND,
+                ..Default::default()
+            });
+        };
+
+        let data = if let Some((msn, part)) = blocking_request {
             match self.get_m3u8_with_blocking(handle, msn, part, skip).await {
                 BlockingPlaylistReload::Found(bytes, hash) => {
                     debug!(
@@ -402,9 +546,7 @@ impl HlsHandler {
                 }
             }
         } else {
-            self.m3u8_cache
-                .resolve_stream(id)
-                .and_then(|handle| self.latest_m3u8(handle, skip))
+            self.latest_m3u8(handle, skip)
         };
 
         if let Some((bytes, hash)) = data {
@@ -419,7 +561,7 @@ impl HlsHandler {
             let body = if gzip {
                 bytes
             } else {
-                Self::decompress_gzip_playlist(bytes)?
+                self.plain_playlist_bytes(handle, bytes, hash)?
             };
             let mut headers = vec![
                 (Cow::Borrowed(ACCEPT_RANGES.as_str()), Cow::Borrowed("none")),
@@ -427,6 +569,7 @@ impl HlsHandler {
                     Cow::Borrowed(VARY.as_str()),
                     Cow::Borrowed("accept-encoding"),
                 ),
+                Self::cache_control_header(LIVE_PLAYLIST_CACHE_CONTROL),
                 Self::priority_header(PLAYLIST_PRIORITY),
             ];
             if gzip {
@@ -484,20 +627,18 @@ impl HlsHandler {
         wildcard_accepts
     }
 
-    fn decompress_gzip_playlist(bytes: Bytes) -> HandlerResult<Bytes> {
-        let mut decoder = GzDecoder::new(bytes.as_ref());
+    fn decompress_gzip_playlist_bytes(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut decoder = GzDecoder::new(bytes);
         let mut decoded = Vec::new();
-        decoder.read_to_end(&mut decoded).map_err(|error| {
+        decoder.read_to_end(&mut decoded)?;
+        Ok(decoded)
+    }
+
+    fn decompress_gzip_playlist(bytes: Bytes) -> HandlerResult<Bytes> {
+        let decoded = Self::decompress_gzip_playlist_bytes(bytes.as_ref()).map_err(|error| {
             ServerError::Config(format!("failed to decompress playlist: {error}"))
         })?;
         Ok(Bytes::from(decoded))
-    }
-
-    fn decompress_gzip_playlist_to_string(bytes: Bytes) -> std::io::Result<String> {
-        let mut decoder = GzDecoder::new(bytes.as_ref());
-        let mut decoded = String::new();
-        decoder.read_to_string(&mut decoded)?;
-        Ok(decoded)
     }
 
     fn skip_requested(qp: &HashMap<&str, &str>) -> bool {
@@ -569,9 +710,7 @@ impl HlsHandler {
     }
 
     fn advance_part_limit(&self, handle: M3u8StreamHandle) -> Option<usize> {
-        let (playlist, _) = self.m3u8_cache.last_for_handle(handle).ok()??;
-        let playlist = Self::decompress_gzip_playlist_to_string(playlist).ok()?;
-        let part_target = parse_part_target_seconds(&playlist)?;
+        let part_target = self.cached_playlist_meta(handle)?.part_target_seconds?;
         if part_target < 1.0 {
             Some((3.0 / part_target).ceil().max(1.0) as usize)
         } else {
@@ -580,21 +719,8 @@ impl HlsHandler {
     }
 
     fn preload_hint_start(&self, handle: M3u8StreamHandle, segment_id: usize) -> Option<usize> {
-        let (playlist, _) = self.m3u8_cache.last_for_handle(handle).ok()??;
-        let playlist = Self::decompress_gzip_playlist_to_string(playlist).ok()?;
-        let expected_uri = format!("s{segment_id}.mp4");
-        playlist.lines().find_map(|line| {
-            let attrs = line.strip_prefix("#EXT-X-PRELOAD-HINT:")?;
-            if parse_attribute_value(attrs, "TYPE")? != "PART" {
-                return None;
-            }
-            if parse_attribute_value(attrs, "URI")? != expected_uri {
-                return None;
-            }
-            parse_attribute_value(attrs, "BYTERANGE-START")?
-                .parse()
-                .ok()
-        })
+        let (hint_segment_id, hint_start) = self.cached_playlist_meta(handle)?.preload_hint?;
+        (hint_segment_id == segment_id).then_some(hint_start)
     }
 
     fn get_m3u8_snapshot(
@@ -715,7 +841,12 @@ impl HlsHandler {
         }
     }
 
-    async fn read_segment(&self, playlist: M3u8StreamHandle, segment_id: usize) -> SegmentRead {
+    async fn read_segment(
+        &self,
+        playlist: M3u8StreamHandle,
+        segment_id: usize,
+        minimum_length: Option<usize>,
+    ) -> SegmentRead {
         let Some((start, end)) = self
             .m3u8_cache
             .get_idxs_for_handle(playlist, segment_id)
@@ -727,7 +858,8 @@ impl HlsHandler {
         let Some(stream) = self.resolve_chunk_stream(playlist.stream_id()) else {
             return SegmentRead::NotFound;
         };
-        let mut bytes = BytesMut::new();
+        let mut parts = Vec::with_capacity(end.saturating_sub(start));
+        let mut total_len: usize = 0;
         for part_id in start..end {
             let Some((part, _hash)) = stream.get(&self.chunk_cache, part_id).await else {
                 return if stream.is_current(&self.chunk_cache) {
@@ -736,17 +868,118 @@ impl HlsHandler {
                     SegmentRead::NotFound
                 };
             };
-            bytes.extend_from_slice(&part);
+            total_len = total_len.saturating_add(part.len());
+            parts.push(part);
         }
         if !stream.is_current(&self.chunk_cache)
             || self.m3u8_cache.resolve_stream(playlist.stream_id()) != Some(playlist)
         {
             return SegmentRead::NotFound;
         }
-        if bytes.is_empty() {
-            SegmentRead::NotFound
-        } else {
-            SegmentRead::Found(bytes.freeze())
+        if total_len == 0 {
+            return SegmentRead::NotFound;
+        }
+        if minimum_length.is_some_and(|minimum| total_len <= minimum) {
+            return SegmentRead::TooShort;
+        }
+        SegmentRead::Found { parts, total_len }
+    }
+
+    fn segment_response_is_immutable(
+        &self,
+        playlist: M3u8StreamHandle,
+        segment_id: usize,
+        byte_range: Option<ByteRangeRequest>,
+    ) -> bool {
+        if byte_range.is_some_and(|range| range.end.is_some()) {
+            return true;
+        }
+        self.m3u8_cache
+            .position_for_handle(playlist)
+            .is_some_and(|position| segment_id < position.segment_id)
+    }
+
+    fn materialize_segment_response(
+        &self,
+        playlist: M3u8StreamHandle,
+        segment_id: usize,
+        parts: Vec<Bytes>,
+        total_len: usize,
+        byte_range: Option<ByteRangeRequest>,
+    ) -> SegmentResponse {
+        let immutable = self.segment_response_is_immutable(playlist, segment_id, byte_range);
+        if let Some(range) = byte_range {
+            if total_len == 0
+                || range.start >= total_len
+                || range.end.is_some_and(|end| end < range.start)
+            {
+                return SegmentResponse::RangeNotSatisfiable { total_len };
+            }
+            let slice_start = range.start;
+            let slice_end = range
+                .end
+                .map_or(total_len - 1, |end| end.min(total_len - 1));
+            let slice_end_excl = slice_end + 1;
+            let slice_len = slice_end_excl - slice_start;
+
+            let mut offset = 0usize;
+            for part in &parts {
+                let part_start = offset;
+                let part_end = offset + part.len();
+                if part_start <= slice_start && slice_end_excl <= part_end {
+                    let body = part.slice((slice_start - part_start)..(slice_end_excl - part_start));
+                    return SegmentResponse::Partial {
+                        body,
+                        start: slice_start,
+                        end: slice_end,
+                        total_len,
+                        immutable,
+                    };
+                }
+                offset = part_end;
+                if part_start >= slice_end_excl {
+                    break;
+                }
+            }
+
+            let mut bytes = BytesMut::with_capacity(slice_len);
+            let mut offset = 0usize;
+            for part in parts {
+                let part_start = offset;
+                let part_end = offset + part.len();
+                if part_end > slice_start && part_start < slice_end_excl {
+                    let copy_start = slice_start.saturating_sub(part_start);
+                    let copy_end = slice_end_excl.min(part_end) - part_start;
+                    bytes.extend_from_slice(&part[copy_start..copy_end]);
+                }
+                offset = part_end;
+                if offset >= slice_end_excl {
+                    break;
+                }
+            }
+            return SegmentResponse::Partial {
+                body: bytes.freeze(),
+                start: slice_start,
+                end: slice_end,
+                total_len,
+                immutable,
+            };
+        }
+
+        if parts.len() == 1 {
+            return SegmentResponse::Found {
+                body: parts.into_iter().next().unwrap(),
+                immutable,
+            };
+        }
+
+        let mut bytes = BytesMut::with_capacity(total_len);
+        for part in parts {
+            bytes.extend_from_slice(&part);
+        }
+        SegmentResponse::Found {
+            body: bytes.freeze(),
+            immutable,
         }
     }
 
@@ -762,6 +995,7 @@ impl HlsHandler {
         &self,
         playlist: M3u8StreamHandle,
         segment_id: usize,
+        byte_range: Option<ByteRangeRequest>,
         minimum_length: Option<usize>,
         allow_missing_range: bool,
         wait: Duration,
@@ -776,13 +1010,13 @@ impl HlsHandler {
             tokio::pin!(playlist_update);
             playlist_update.as_mut().enable();
 
-            match self.read_segment(playlist, segment_id).await {
-                SegmentRead::Found(bytes)
-                    if minimum_length.is_none_or(|minimum| bytes.len() > minimum) =>
-                {
-                    return SegmentResponse::Found(bytes);
+            match self.read_segment(playlist, segment_id, minimum_length).await {
+                SegmentRead::Found { parts, total_len } => {
+                    return self.materialize_segment_response(
+                        playlist, segment_id, parts, total_len, byte_range,
+                    );
                 }
-                SegmentRead::Found(_) => {}
+                SegmentRead::TooShort => {}
                 SegmentRead::Missing(stream, part_id) => {
                     if let Some(part_notifier) =
                         stream.exact_part_notifier(&self.chunk_cache, part_id)
@@ -851,12 +1085,16 @@ impl HlsHandler {
         });
 
         let Some(blocking_start) = blocking_start else {
-            match self.read_segment(playlist, segment_id).await {
-                SegmentRead::Found(bytes) => return SegmentResponse::Found(bytes),
+            match self.read_segment(playlist, segment_id, None).await {
+                SegmentRead::Found { parts, total_len } => {
+                    return self.materialize_segment_response(
+                        playlist, segment_id, parts, total_len, byte_range,
+                    );
+                }
                 SegmentRead::NotFound => {
                     return SegmentResponse::Status(StatusCode::NOT_FOUND);
                 }
-                SegmentRead::Missing(_, _) => {}
+                SegmentRead::TooShort | SegmentRead::Missing(_, _) => {}
             }
             if !self.segment_is_advertised(playlist, segment_id) {
                 return SegmentResponse::Status(StatusCode::NOT_FOUND);
@@ -871,6 +1109,7 @@ impl HlsHandler {
                 .wait_for_segment(
                     playlist,
                     segment_id,
+                    byte_range,
                     None,
                     false,
                     SEGMENT_AVAILABILITY_TIMEOUT,
@@ -900,6 +1139,7 @@ impl HlsHandler {
             .wait_for_segment(
                 playlist,
                 segment_id,
+                byte_range,
                 Some(blocking_start),
                 true,
                 BLOCKING_RELOAD_TIMEOUT,
@@ -974,7 +1214,10 @@ impl RequestHandler for HlsHandler {
                             status: StatusCode::OK,
                             body: Some(data),
                             content_type: Some("video/mp4".into()),
-                            headers: vec![Self::priority_header(MEDIA_PRIORITY)],
+                            headers: vec![
+                                Self::cache_control_header(IMMUTABLE_MEDIA_CACHE_CONTROL),
+                                Self::priority_header(MEDIA_PRIORITY),
+                            ],
                             ..Default::default()
                         })
                     } else {
@@ -986,13 +1229,79 @@ impl RequestHandler for HlsHandler {
                 } else if file.starts_with('s') {
                     if let Some(id) = Self::extract_id(file) {
                         match self.get_segment_for_request(&req, sid, id).await {
-                            SegmentResponse::Found(bytes) => Ok(HandlerResponse {
-                                status: StatusCode::OK,
-                                body: Some(bytes),
-                                content_type: Self::detect_content_type(file).map(Into::into),
-                                headers: vec![Self::priority_header(MEDIA_PRIORITY)],
-                                ..Default::default()
-                            }),
+                            SegmentResponse::Found { body, immutable } => {
+                                let cache_control = if immutable {
+                                    IMMUTABLE_MEDIA_CACHE_CONTROL
+                                } else {
+                                    LIVE_PLAYLIST_CACHE_CONTROL
+                                };
+                                Ok(HandlerResponse {
+                                    status: StatusCode::OK,
+                                    body: Some(body),
+                                    content_type: Self::detect_content_type(file).map(Into::into),
+                                    headers: vec![
+                                        Self::cache_control_header(cache_control),
+                                        Self::priority_header(MEDIA_PRIORITY),
+                                    ],
+                                    ..Default::default()
+                                })
+                            }
+                            SegmentResponse::Partial {
+                                body,
+                                start,
+                                end,
+                                total_len,
+                                immutable,
+                            } => {
+                                let cache_control = if immutable {
+                                    IMMUTABLE_MEDIA_CACHE_CONTROL
+                                } else {
+                                    LIVE_PLAYLIST_CACHE_CONTROL
+                                };
+                                Ok(HandlerResponse {
+                                    status: StatusCode::PARTIAL_CONTENT,
+                                    headers: vec![
+                                        (
+                                            Cow::Borrowed(ACCEPT_RANGES.as_str()),
+                                            Cow::Borrowed("bytes"),
+                                        ),
+                                        (
+                                            Cow::Borrowed(CONTENT_RANGE.as_str()),
+                                            Cow::Owned(format!("bytes {start}-{end}/{total_len}")),
+                                        ),
+                                        (
+                                            Cow::Borrowed(CONTENT_LENGTH.as_str()),
+                                            Cow::Owned(body.len().to_string()),
+                                        ),
+                                        Self::cache_control_header(cache_control),
+                                        Self::priority_header(MEDIA_PRIORITY),
+                                    ],
+                                    body: Some(body),
+                                    content_type: Self::detect_content_type(file).map(Into::into),
+                                    ..Default::default()
+                                })
+                            }
+                            SegmentResponse::RangeNotSatisfiable { total_len } => {
+                                Ok(HandlerResponse {
+                                    status: StatusCode::RANGE_NOT_SATISFIABLE,
+                                    body: Some(Bytes::new()),
+                                    headers: vec![
+                                        (
+                                            Cow::Borrowed(ACCEPT_RANGES.as_str()),
+                                            Cow::Borrowed("bytes"),
+                                        ),
+                                        (
+                                            Cow::Borrowed(CONTENT_RANGE.as_str()),
+                                            Cow::Owned(format!("bytes */{total_len}")),
+                                        ),
+                                        (
+                                            Cow::Borrowed(CONTENT_LENGTH.as_str()),
+                                            Cow::Borrowed("0"),
+                                        ),
+                                    ],
+                                    ..Default::default()
+                                })
+                            }
                             SegmentResponse::Status(status) => Ok(HandlerResponse {
                                 status,
                                 ..Default::default()
@@ -1012,7 +1321,10 @@ impl RequestHandler for HlsHandler {
                                     status: StatusCode::OK,
                                     body: Some(d.0),
                                     content_type: Self::detect_content_type(file).map(Into::into),
-                                    headers: vec![Self::priority_header(MEDIA_PRIORITY)],
+                                    headers: vec![
+                                        Self::cache_control_header(IMMUTABLE_MEDIA_CACHE_CONTROL),
+                                        Self::priority_header(MEDIA_PRIORITY),
+                                    ],
                                     etag: Some(d.1),
                                 })
                             } else {
@@ -1057,6 +1369,25 @@ fn parse_part_target_seconds(playlist: &str) -> Option<f64> {
         parse_attribute_value(attrs, "PART-TARGET")
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|value| value.is_finite() && *value > 0.0)
+    })
+}
+
+fn parse_preload_hint(playlist: &str) -> Option<(usize, usize)> {
+    playlist.lines().find_map(|line| {
+        let attrs = line.strip_prefix("#EXT-X-PRELOAD-HINT:")?;
+        if parse_attribute_value(attrs, "TYPE")? != "PART" {
+            return None;
+        }
+        let uri = parse_attribute_value(attrs, "URI")?;
+        let segment_id = uri
+            .strip_prefix('s')?
+            .strip_suffix(".mp4")?
+            .parse::<usize>()
+            .ok()?;
+        let start = parse_attribute_value(attrs, "BYTERANGE-START")?
+            .parse::<usize>()
+            .ok()?;
+        Some((segment_id, start))
     })
 }
 
@@ -1905,9 +2236,13 @@ mod tests {
         let (response, _) = tokio::join!(response_fut, publish_fut);
         let response = response.unwrap();
 
-        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(response.content_type.as_deref(), Some("video/mp4"));
-        assert_eq!(response.body.as_deref(), Some(&b"part-onepart-two"[..]));
+        assert_eq!(
+            response_header(&response, CONTENT_RANGE.as_str()),
+            Some("bytes 8-15/16")
+        );
+        assert_eq!(response.body.as_deref(), Some(&b"part-two"[..]));
     }
 
     #[tokio::test]
@@ -1956,8 +2291,140 @@ mod tests {
         let (response, _) = tokio::join!(response_fut, publish_fut);
         let response = response.unwrap();
 
-        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
         assert_eq!(response.content_type.as_deref(), Some("video/mp4"));
+        assert_eq!(
+            response_header(&response, CONTENT_RANGE.as_str()),
+            Some("bytes 0-15/16")
+        );
         assert_eq!(response.body.as_deref(), Some(&b"part-onepart-two"[..]));
+    }
+
+    #[tokio::test]
+    async fn segment_range_slices_single_part_and_emits_cache_control_headers() {
+        let options = Options::default();
+        let chunk_cache = Arc::new(ChunkCache::new(options));
+        let m3u8_cache = Arc::new(M3u8Cache::new(options));
+        let stream_handle = chunk_cache.resolve_or_create_stream(1).await;
+        chunk_cache
+            .add_for_handle(stream_handle, 1, Bytes::from_static(b"aaaaaaaa"))
+            .await
+            .unwrap();
+        chunk_cache
+            .add_for_handle(stream_handle, 2, Bytes::from_static(b"bbbbbbbb"))
+            .await
+            .unwrap();
+        chunk_cache
+            .add_for_handle(stream_handle, 3, Bytes::from_static(b"cccccccc"))
+            .await
+            .unwrap();
+        m3u8_cache
+            .add(
+                1,
+                1,
+                1,
+                0,
+                Bytes::from_static(b"#EXTM3U\n#EXT-X-PART-INF:PART-TARGET=0.25000\n"),
+            )
+            .unwrap();
+        m3u8_cache
+            .add(
+                1,
+                1,
+                2,
+                1,
+                Bytes::from_static(b"#EXTM3U\n#EXT-X-PART-INF:PART-TARGET=0.25000\n"),
+            )
+            .unwrap();
+        m3u8_cache
+            .add(
+                1,
+                2,
+                3,
+                0,
+                Bytes::from_static(b"#EXTM3U\n#EXT-X-PART-INF:PART-TARGET=0.25000\n"),
+            )
+            .unwrap();
+        m3u8_cache
+            .set_init(1, Bytes::from_static(b"init-mp4"))
+            .unwrap();
+
+        let handler = HlsHandler::new(chunk_cache, m3u8_cache);
+
+        let playlist_resp = handler
+            .handle(
+                Request::builder().uri("/1/stream.m3u8").body(()).unwrap(),
+                vec!["1", "stream.m3u8"],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_header(&playlist_resp, CACHE_CONTROL.as_str()),
+            Some(LIVE_PLAYLIST_CACHE_CONTROL)
+        );
+
+        let init_resp = handler
+            .handle(
+                Request::builder().uri("/1/init.mp4").body(()).unwrap(),
+                vec!["1", "init.mp4"],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_header(&init_resp, CACHE_CONTROL.as_str()),
+            Some(IMMUTABLE_MEDIA_CACHE_CONTROL)
+        );
+
+        let part_resp = handler
+            .handle(
+                Request::builder().uri("/1/p1.mp4").body(()).unwrap(),
+                vec!["1", "p1.mp4"],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_header(&part_resp, CACHE_CONTROL.as_str()),
+            Some(IMMUTABLE_MEDIA_CACHE_CONTROL)
+        );
+
+        let range_resp = handler
+            .handle(
+                Request::builder()
+                    .uri("/1/s1.mp4")
+                    .header(RANGE, "bytes=9-14")
+                    .body(())
+                    .unwrap(),
+                vec!["1", "s1.mp4"],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response_header(&range_resp, CONTENT_RANGE.as_str()),
+            Some("bytes 9-14/16")
+        );
+        assert_eq!(
+            response_header(&range_resp, CACHE_CONTROL.as_str()),
+            Some(IMMUTABLE_MEDIA_CACHE_CONTROL)
+        );
+        assert_eq!(range_resp.body.as_deref(), Some(&b"bbbbbb"[..]));
+
+        let open_seg_resp = handler
+            .handle(
+                Request::builder().uri("/1/s2.mp4").body(()).unwrap(),
+                vec!["1", "s2.mp4"],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_seg_resp.status, StatusCode::OK);
+        assert_eq!(
+            response_header(&open_seg_resp, CACHE_CONTROL.as_str()),
+            Some(LIVE_PLAYLIST_CACHE_CONTROL)
+        );
     }
 }

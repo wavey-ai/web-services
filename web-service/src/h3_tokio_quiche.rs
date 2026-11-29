@@ -11,11 +11,12 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as base64_engine, Engine as _};
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream::select_all, SinkExt, StreamExt};
 use http::{
     header::{HOST, RANGE},
     HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
 };
+use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     fs,
     net::SocketAddr,
@@ -47,6 +48,9 @@ const MAX_CONCURRENT_STREAMS: u64 = 256;
 const MAX_UDP_PAYLOAD_BYTES: usize = 1_400;
 const QPACK_TABLE_BYTES: u64 = 4 * 1024;
 const QPACK_BLOCKED_STREAMS: u64 = 16;
+const UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const MAX_REUSEPORT_SOCKETS: usize = 8;
 
 pub struct TokioQuicheHttp3Server {
     config: ServerConfig,
@@ -103,7 +107,7 @@ impl TokioQuicheHttp3Server {
 
             let tls_files = MaterializedTls::new(&self.config)?;
             let addr = SocketAddr::new(self.config.bind_addr, self.config.port);
-            let socket = UdpSocket::bind(addr).await?;
+            let sockets = bind_udp_sockets(addr)?;
 
             let quic = quic_settings(
                 self.config.handshake_timeout_ms,
@@ -121,7 +125,7 @@ impl TokioQuicheHttp3Server {
                 Hooks::default(),
             );
             let listeners =
-                tokio_quiche::listen([socket], params, DefaultMetrics).map_err(ServerError::Io)?;
+                tokio_quiche::listen(sockets, params, DefaultMetrics).map_err(ServerError::Io)?;
             if listeners.is_empty() {
                 return Err(ServerError::Config(
                     "tokio-quiche created no UDP listener".into(),
@@ -129,7 +133,7 @@ impl TokioQuicheHttp3Server {
             }
             Ok((tls_files, listeners))
         };
-        let (tls_files, mut listeners) = match startup.await {
+        let (tls_files, listeners) = match startup.await {
             Ok(startup) => startup,
             Err(error) => {
                 if let Some(startup_tx) = startup_tx {
@@ -138,9 +142,7 @@ impl TokioQuicheHttp3Server {
                 return Err(error);
             }
         };
-        let accepted = listeners
-            .first_mut()
-            .expect("tokio-quiche listener list was checked during startup");
+        let mut accepted = select_all(listeners);
         if let Some(startup_tx) = startup_tx {
             let _ = startup_tx.send(Ok(()));
         }
@@ -196,6 +198,58 @@ impl TokioQuicheHttp3Server {
         drop(tls_files);
         Ok(())
     }
+}
+
+fn configure_udp_socket(addr: SocketAddr, reuse_port: bool) -> ServerResult<UdpSocket> {
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))
+        .map_err(ServerError::Io)?;
+    let _ = socket.set_reuse_address(true);
+    #[cfg(target_os = "linux")]
+    if reuse_port {
+        socket.set_reuse_port(true).map_err(ServerError::Io)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = reuse_port;
+    let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    socket.set_nonblocking(true).map_err(ServerError::Io)?;
+    socket.bind(&addr.into()).map_err(ServerError::Io)?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_socket).map_err(ServerError::Io)
+}
+
+fn bind_udp_sockets(addr: SocketAddr) -> ServerResult<Vec<UdpSocket>> {
+    #[cfg(target_os = "linux")]
+    let target_sockets = if addr.port() != 0 {
+        std::thread::available_parallelism()
+            .map(|parallelism| parallelism.get())
+            .unwrap_or(1)
+            .clamp(1, MAX_REUSEPORT_SOCKETS)
+    } else {
+        1
+    };
+    #[cfg(not(target_os = "linux"))]
+    let target_sockets = 1usize;
+
+    if target_sockets > 1 {
+        let mut sockets = Vec::with_capacity(target_sockets);
+        let mut reuse_port_ok = true;
+        for _ in 0..target_sockets {
+            match configure_udp_socket(addr, true) {
+                Ok(socket) => sockets.push(socket),
+                Err(_) if sockets.is_empty() => {
+                    reuse_port_ok = false;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if reuse_port_ok && !sockets.is_empty() {
+            return Ok(sockets);
+        }
+    }
+
+    Ok(vec![configure_udp_socket(addr, false)?])
 }
 
 fn quic_settings(handshake_timeout_ms: u64, max_connections: usize) -> QuicSettings {
@@ -288,7 +342,16 @@ async fn serve_connection(
                             ));
                         }
                         Err(_) => {
-                            send_overload_response(incoming_headers).await?;
+                            request_tasks.spawn(async move {
+                                if let Err(error) = send_overload_response(incoming_headers).await {
+                                    tracing::debug!(
+                                        backend = "tokio-quiche",
+                                        %error,
+                                        "failed to send H3 503 overload response"
+                                    );
+                                }
+                                Ok(())
+                            });
                         }
                     }
                 }
@@ -555,14 +618,23 @@ where
 /// becomes shared, that implicit reset disappears and the signal has to come
 /// back — `h3_streaming_reset.rs` covers the behaviour either way.
 struct TokioQuicheStreamWriter {
-    sender: tokio::sync::Mutex<OutboundFrameSender>,
+    /// `PollSender` is `Send` but not `Sync`; wrapping in `std::sync::Mutex`
+    /// satisfies `StreamWriter: Sync` while `get_mut()` provides lock-free
+    /// `&mut OutboundFrameSender` access since every method takes `&mut self`.
+    sender: std::sync::Mutex<OutboundFrameSender>,
 }
 
 impl TokioQuicheStreamWriter {
     fn new(sender: OutboundFrameSender) -> Self {
         Self {
-            sender: tokio::sync::Mutex::new(sender),
+            sender: std::sync::Mutex::new(sender),
         }
+    }
+
+    fn sender_mut(&mut self) -> &mut OutboundFrameSender {
+        self.sender
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -570,27 +642,21 @@ impl TokioQuicheStreamWriter {
 impl StreamWriter for TokioQuicheStreamWriter {
     async fn send_response(&mut self, mut response: Response<()>) -> Result<(), ServerError> {
         add_cors_response_headers(&mut response);
-        self.sender
-            .lock()
-            .await
+        self.sender_mut()
             .send(OutboundFrame::Headers(response_headers(&response), None))
             .await
             .map_err(|error| transport_server_error(error.to_string()))
     }
 
     async fn send_data(&mut self, data: Bytes) -> Result<(), ServerError> {
-        self.sender
-            .lock()
-            .await
+        self.sender_mut()
             .send(OutboundFrame::Body(data, false))
             .await
             .map_err(|error| transport_server_error(error.to_string()))
     }
 
     async fn finish(&mut self) -> Result<(), ServerError> {
-        self.sender
-            .lock()
-            .await
+        self.sender_mut()
             .send(OutboundFrame::Body(Bytes::new(), true))
             .await
             .map_err(|error| transport_server_error(error.to_string()))?;

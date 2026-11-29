@@ -12,7 +12,7 @@ use bytes::{Buf, Bytes};
 use futures_util::stream::unfold;
 use h3::error::Code;
 use h3::ext::Protocol;
-use h3::server::{Connection, RequestStream};
+use h3::server::{Connection, RequestResolver, RequestStream};
 use h3_quinn::quinn::{self, crypto::rustls::QuicServerConfig};
 use h3_webtransport::server::WebTransportSession;
 use http::{header::RANGE, HeaderName, HeaderValue, Method, Response, StatusCode};
@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tls_helpers::{load_certs_from_base64, load_keys_from_base64};
 use tokio::{
-    sync::{watch, Mutex, Semaphore},
+    sync::{mpsc, watch, Mutex, Semaphore},
     task::{JoinError, JoinSet},
     time::{timeout, Duration},
 };
@@ -150,24 +150,32 @@ impl StreamWriter for H3SharedStreamWriter {
 
 /// Stream writer using split send half for true bidirectional streaming without lock contention
 pub struct H3SplitStreamWriter {
-    stream: Arc<Mutex<RequestStream<h3_quinn::SendStream<Bytes>, Bytes>>>,
+    stream: RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    finished: bool,
+}
+
+impl Drop for H3SplitStreamWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.stream.stop_stream(Code::H3_INTERNAL_ERROR);
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl StreamWriter for H3SplitStreamWriter {
     async fn send_response(&mut self, mut response: Response<()>) -> Result<(), ServerError> {
         add_cors_response_headers(&mut response);
-        let mut guard = self.stream.lock().await;
-        guard
+        self.stream
             .send_response(response)
             .await
             .map_err(|e| ServerError::Handler(Box::new(H3Error::Transport(e.to_string()))))
     }
 
     async fn send_data(&mut self, data: Bytes) -> Result<(), ServerError> {
-        let mut guard = self.stream.lock().await;
         if data.len() <= H3_MAX_DATA_CHUNK {
-            return guard
+            return self
+                .stream
                 .send_data(data)
                 .await
                 .map_err(|e| ServerError::Handler(Box::new(H3Error::Transport(e.to_string()))));
@@ -176,13 +184,13 @@ impl StreamWriter for H3SplitStreamWriter {
         let mut remaining = data;
         while remaining.len() > H3_MAX_DATA_CHUNK {
             let chunk = remaining.split_to(H3_MAX_DATA_CHUNK);
-            guard
+            self.stream
                 .send_data(chunk)
                 .await
                 .map_err(|e| ServerError::Handler(Box::new(H3Error::Transport(e.to_string()))))?;
         }
         if !remaining.is_empty() {
-            guard
+            self.stream
                 .send_data(remaining)
                 .await
                 .map_err(|e| ServerError::Handler(Box::new(H3Error::Transport(e.to_string()))))?;
@@ -191,7 +199,11 @@ impl StreamWriter for H3SplitStreamWriter {
     }
 
     async fn finish(&mut self) -> Result<(), ServerError> {
-        // Don't finish here - the caller will finish after route_body_stream returns
+        self.stream
+            .finish()
+            .await
+            .map_err(|e| ServerError::Handler(Box::new(H3Error::Transport(e.to_string()))))?;
+        self.finished = true;
         Ok(())
     }
 }
@@ -335,71 +347,59 @@ impl Http3Server {
     }
 }
 
+type PendingWebTransport = (
+    http::Request<()>,
+    RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    RequestPermit,
+);
+
 async fn handle_h3_connection(
     mut conn: Connection<h3_quinn::Connection, Bytes>,
     router: Arc<dyn Router>,
     request_limit: Arc<RequestLimiter>,
 ) -> Result<(), H3Error> {
     let mut request_tasks = JoinSet::new();
+    let has_webtransport = router.webtransport_handler().is_some();
+    let (wt_tx, mut wt_rx) = mpsc::channel::<PendingWebTransport>(1);
     loop {
         tokio::select! {
             accepted = conn.accept(), if request_tasks.len() < H3_MAX_IN_FLIGHT_REQUESTS => match accepted {
                 Ok(Some(resolver)) => {
-                    let resolving = resolver.resolve_request();
-                    tokio::pin!(resolving);
-                    let resolved = loop {
-                        tokio::select! {
-                            resolved = &mut resolving => break resolved,
-                            Some(result) = request_tasks.join_next(), if !request_tasks.is_empty() => {
-                                log_h3_request_task_result(result, "HTTP/3 request failed");
-                            }
-                        }
-                    };
-                    let (req, stream) = resolved
-                        .map_err(|e| H3Error::Transport(e.to_string()))?;
-                    let Ok(request_permit) = Arc::clone(&request_limit).try_acquire_owned() else {
-                        send_h3_empty_response(StatusCode::SERVICE_UNAVAILABLE, stream).await?;
-                        continue;
-                    };
-                    let ext = req.extensions();
-                    if req.method() == Method::CONNECT
-                        && ext.get::<Protocol>() == Some(&Protocol::WEB_TRANSPORT)
-                    {
-                        let _request_permit = request_permit;
-                        if let Some(handler) = router.webtransport_handler() {
-                            let session = WebTransportSession::accept(req, stream, conn)
-                                .await
-                                .map_err(|e| H3Error::Transport(e.to_string()))?;
-                            handler
-                                .handle_session(session)
-                                .await
-                                .map_err(H3Error::Router)?;
-                        } else {
-                            send_h3_empty_response(StatusCode::NOT_FOUND, stream).await?;
-                            continue;
-                        }
-                        return Ok(());
-                    }
                     let router = Arc::clone(&router);
-                    let has_body_stream_handler = router.has_body_stream_handler(req.uri().path());
-                    let is_streaming =
-                        !has_body_stream_handler && router.is_streaming(req.uri().path());
-                    let has_body_handler = !has_body_stream_handler
-                        && !is_streaming
-                        && router.has_body_handler(req.uri().path());
-                    request_tasks.spawn(dispatch_h3_request(
-                        req,
-                        stream,
+                    let request_limit = Arc::clone(&request_limit);
+                    let wt_tx = has_webtransport.then(|| wt_tx.clone());
+                    request_tasks.spawn(resolve_and_dispatch_h3_request(
+                        resolver,
                         router,
-                        has_body_stream_handler,
-                        is_streaming,
-                        has_body_handler,
-                        request_permit,
+                        request_limit,
+                        wt_tx,
                     ));
                 }
                 Ok(None) => break,
                 Err(_) => break,
             },
+            Some((req, stream, _request_permit)) = wt_rx.recv(), if has_webtransport => {
+                if let Some(handler) = router.webtransport_handler() {
+                    let session = WebTransportSession::accept(req, stream, conn)
+                        .await
+                        .map_err(|e| H3Error::Transport(e.to_string()))?;
+                    let result = handler
+                        .handle_session(session)
+                        .await
+                        .map_err(H3Error::Router);
+                    request_tasks.abort_all();
+                    while let Some(task_result) = request_tasks.join_next().await {
+                        log_h3_request_task_result(
+                            task_result,
+                            "HTTP/3 request failed while closing connection",
+                        );
+                    }
+                    return result;
+                }
+                if let Err(error) = send_h3_empty_response(StatusCode::NOT_FOUND, stream).await {
+                    tracing::debug!(%error, "failed to send H3 404 for disabled WebTransport");
+                }
+            }
             Some(result) = request_tasks.join_next(), if !request_tasks.is_empty() => {
                 log_h3_request_task_result(result, "HTTP/3 request failed");
             }
@@ -414,6 +414,48 @@ async fn handle_h3_connection(
         log_h3_request_task_result(result, "HTTP/3 request failed while closing connection");
     }
     Ok(())
+}
+
+async fn resolve_and_dispatch_h3_request(
+    resolver: RequestResolver<h3_quinn::Connection, Bytes>,
+    router: Arc<dyn Router>,
+    request_limit: Arc<RequestLimiter>,
+    wt_tx: Option<mpsc::Sender<PendingWebTransport>>,
+) -> Result<(), H3Error> {
+    let (req, stream) = resolver
+        .resolve_request()
+        .await
+        .map_err(|e| H3Error::Transport(e.to_string()))?;
+    let Ok(request_permit) = Arc::clone(&request_limit).try_acquire_owned() else {
+        if let Err(error) = send_h3_empty_response(StatusCode::SERVICE_UNAVAILABLE, stream).await {
+            tracing::debug!(%error, "failed to send H3 503 overload response");
+        }
+        return Ok(());
+    };
+    if req.method() == Method::CONNECT
+        && req.extensions().get::<Protocol>() == Some(&Protocol::WEB_TRANSPORT)
+    {
+        if let Some(wt_tx) = wt_tx {
+            let _ = wt_tx.send((req, stream, request_permit)).await;
+        } else if let Err(error) = send_h3_empty_response(StatusCode::NOT_FOUND, stream).await {
+            tracing::debug!(%error, "failed to send H3 404 for disabled WebTransport");
+        }
+        return Ok(());
+    }
+    let has_body_stream_handler = router.has_body_stream_handler(req.uri().path());
+    let is_streaming = !has_body_stream_handler && router.is_streaming(req.uri().path());
+    let has_body_handler =
+        !has_body_stream_handler && !is_streaming && router.has_body_handler(req.uri().path());
+    dispatch_h3_request(
+        req,
+        stream,
+        router,
+        has_body_stream_handler,
+        is_streaming,
+        has_body_handler,
+        request_permit,
+    )
+    .await
 }
 
 fn log_h3_request_task_result(
@@ -458,41 +500,25 @@ async fn handle_h3_body_stream_request(
     stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     router: Arc<dyn Router>,
 ) -> Result<(), H3Error> {
-    let shared_stream = Arc::new(Mutex::new(stream));
-    let body_stream: BodyStream =
-        Box::pin(unfold(Arc::clone(&shared_stream), |shared| async move {
-            let recv = {
-                let mut guard = shared.lock().await;
-                guard.recv_data().await
-            };
-            match recv {
-                Ok(Some(mut chunk)) => {
-                    let data = chunk.copy_to_bytes(chunk.remaining());
-                    Some((Ok(data), shared))
-                }
-                Ok(None) => None,
-                Err(e) => Some((Err(ServerError::Handler(Box::new(e))), shared)),
+    let (send_stream, recv_stream) = stream.split();
+    let body_stream: BodyStream = Box::pin(unfold(recv_stream, |mut recv| async move {
+        match recv.recv_data().await {
+            Ok(Some(mut chunk)) => {
+                let data = chunk.copy_to_bytes(chunk.remaining());
+                Some((Ok(data), recv))
             }
-        }));
-    let writer = H3SharedStreamWriter {
-        stream: Arc::clone(&shared_stream),
+            Ok(None) => None,
+            Err(e) => Some((Err(ServerError::Handler(Box::new(e))), recv)),
+        }
+    }));
+    let writer = H3SplitStreamWriter {
+        stream: send_stream,
+        finished: false,
     };
-    let handler_result = router
+    router
         .route_body_stream(req, body_stream, Box::new(writer))
         .await
-        .map_err(H3Error::Router);
-    let mut guard = shared_stream.lock().await;
-    if let Err(error) = handler_result {
-        // Reset rather than finish: the response head may already be on the
-        // wire, so a clean finish would look like a complete short body.
-        guard.stop_stream(Code::H3_INTERNAL_ERROR);
-        return Err(error);
-    }
-    guard
-        .finish()
-        .await
-        .map_err(|e| H3Error::Transport(e.to_string()))?;
-    Ok(())
+        .map_err(H3Error::Router)
 }
 
 async fn handle_h3_request(
@@ -504,30 +530,24 @@ async fn handle_h3_request(
     let is_preflight = req.method() == Method::OPTIONS;
     let range_header = req.headers().get(RANGE).cloned();
     if has_body_handler {
-        let shared_stream = Arc::new(Mutex::new(stream));
-        let body_stream: BodyStream =
-            Box::pin(unfold(Arc::clone(&shared_stream), |shared| async move {
-                let recv = {
-                    let mut guard = shared.lock().await;
-                    guard.recv_data().await
-                };
-                match recv {
-                    Ok(Some(mut chunk)) => {
-                        let data = chunk.copy_to_bytes(chunk.remaining());
-                        Some((Ok(data), shared))
-                    }
-                    Ok(None) => None,
-                    Err(e) => Some((Err(ServerError::Handler(Box::new(e))), shared)),
+        let (mut send_stream, recv_stream) = stream.split();
+        let body_stream: BodyStream = Box::pin(unfold(recv_stream, |mut recv| async move {
+            match recv.recv_data().await {
+                Ok(Some(mut chunk)) => {
+                    let data = chunk.copy_to_bytes(chunk.remaining());
+                    Some((Ok(data), recv))
                 }
-            }));
+                Ok(None) => None,
+                Err(e) => Some((Err(ServerError::Handler(Box::new(e))), recv)),
+            }
+        }));
         let handler_response = router
             .route_body(req, body_stream)
             .await
             .map_err(H3Error::Router)?;
-        let mut guard = shared_stream.lock().await;
         return send_h3_response(
             apply_byte_range(range_header.as_ref(), handler_response),
-            &mut guard,
+            &mut send_stream,
             is_preflight,
         )
         .await;
@@ -542,11 +562,14 @@ async fn handle_h3_request(
     .await
 }
 
-async fn send_h3_response(
+async fn send_h3_response<S>(
     handler_response: crate::traits::HandlerResponse,
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<S, Bytes>,
     is_preflight: bool,
-) -> Result<(), H3Error> {
+) -> Result<(), H3Error>
+where
+    S: h3::quic::SendStream<Bytes>,
+{
     let mut builder = http::Response::builder().status(handler_response.status);
     if let Some(ct) = handler_response.content_type {
         builder = builder.header(

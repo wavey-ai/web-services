@@ -561,8 +561,8 @@ impl ActiveStreamInfo {
 struct StageLane {
     cache: Arc<ChunkCache>,
     started: Vec<AtomicBool>,
-    claims: Arc<RwLock<Vec<Option<String>>>>,
-    reader_positions: Arc<RwLock<Vec<HashMap<String, usize>>>>,
+    claims: Vec<StdRwLock<Option<String>>>,
+    reader_positions: Vec<StdRwLock<HashMap<String, usize>>>,
     reader_notifies: Vec<Arc<Notify>>,
 }
 
@@ -572,12 +572,14 @@ impl StageLane {
         let started: Vec<AtomicBool> = (0..config.num_streams)
             .map(|_| AtomicBool::new(false))
             .collect();
-        let claims: Vec<Option<String>> = (0..config.num_streams).map(|_| None).collect();
+        let claims: Vec<StdRwLock<Option<String>>> = (0..config.num_streams)
+            .map(|_| StdRwLock::new(None))
+            .collect();
 
         Self {
             cache,
             started,
-            claims: Arc::new(RwLock::new(claims)),
+            claims,
             reader_positions: new_reader_positions(config.num_streams),
             reader_notifies: new_reader_notifies(config.num_streams),
         }
@@ -590,25 +592,24 @@ impl StageLane {
         self.cache.last(stream_idx).unwrap_or(0)
     }
 
-    async fn clear_slot_state(&self, stream_idx: usize) {
+    fn clear_slot_state(&self, stream_idx: usize) {
         self.cache.reset_stream_idx(stream_idx);
         self.started[stream_idx].store(false, Ordering::SeqCst);
-        {
-            let mut claims = self.claims.write().await;
-            claims[stream_idx] = None;
-        }
-        {
-            let mut positions = self.reader_positions.write().await;
-            positions[stream_idx].clear();
-        }
+        *self.claims[stream_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.reader_positions[stream_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.reader_notifies[stream_idx].notify_waiters();
     }
 }
 
-fn new_reader_positions(num_streams: usize) -> Arc<RwLock<Vec<HashMap<String, usize>>>> {
-    Arc::new(RwLock::new(
-        (0..num_streams).map(|_| HashMap::new()).collect(),
-    ))
+fn new_reader_positions(num_streams: usize) -> Vec<StdRwLock<HashMap<String, usize>>> {
+    (0..num_streams)
+        .map(|_| StdRwLock::new(HashMap::new()))
+        .collect()
 }
 
 fn new_reader_notifies(num_streams: usize) -> Vec<Arc<Notify>> {
@@ -818,10 +819,10 @@ pub struct UploadResponseService {
     response_finished: Vec<AtomicBool>,
     response_claim_required: Vec<AtomicBool>,
     /// Per-stream worker sets: which worker IDs are reading/processing each stream
-    stream_workers: Arc<RwLock<Vec<std::collections::HashSet<String>>>>,
-    request_reader_positions: Arc<RwLock<Vec<HashMap<String, usize>>>>,
+    stream_workers: Vec<StdRwLock<std::collections::HashSet<String>>>,
+    request_reader_positions: Vec<StdRwLock<HashMap<String, usize>>>,
     request_reader_notifies: Vec<Arc<Notify>>,
-    response_reader_positions: Arc<RwLock<Vec<HashMap<String, usize>>>>,
+    response_reader_positions: Vec<StdRwLock<HashMap<String, usize>>>,
     response_reader_notifies: Vec<Arc<Notify>>,
     /// Per-stream response claim and write capability.
     response_claims: Vec<Mutex<Option<ResponseClaim>>>,
@@ -906,8 +907,8 @@ impl UploadResponseService {
             .collect();
 
         // Initialize per-stream worker sets (for readers)
-        let stream_workers: Vec<std::collections::HashSet<String>> = (0..config.num_streams)
-            .map(|_| std::collections::HashSet::new())
+        let stream_workers: Vec<StdRwLock<std::collections::HashSet<String>>> = (0..config.num_streams)
+            .map(|_| StdRwLock::new(std::collections::HashSet::new()))
             .collect();
 
         // Initialize per-stream response claims (for exclusive writer)
@@ -935,7 +936,7 @@ impl UploadResponseService {
             response_claim_required: (0..config.num_streams)
                 .map(|_| AtomicBool::new(false))
                 .collect(),
-            stream_workers: Arc::new(RwLock::new(stream_workers)),
+            stream_workers,
             request_reader_positions: new_reader_positions(config.num_streams),
             request_reader_notifies: new_reader_notifies(config.num_streams),
             response_reader_positions: new_reader_positions(config.num_streams),
@@ -971,10 +972,11 @@ impl UploadResponseService {
     }
 
     fn is_current_slot(&self, stream_id: u64, stream_idx: usize) -> bool {
-        self.slot_stream_ids
-            .get(stream_idx)
-            .is_some_and(|current| current.load(Ordering::Acquire) == stream_id)
-            && self.stream_idx(stream_id) == Some(stream_idx)
+        stream_id != 0
+            && self
+                .slot_stream_ids
+                .get(stream_idx)
+                .is_some_and(|current| current.load(Ordering::Acquire) == stream_id)
     }
 
     fn notify_response_update(&self, stream_idx: usize) {
@@ -1088,14 +1090,44 @@ impl UploadResponseService {
         stages.get(stage).cloned()
     }
 
+    fn backpressure_deadline(&self) -> Option<Instant> {
+        (self.backpressure == UploadResponseBackpressure::Timed).then(|| {
+            Instant::now() + Duration::from_millis(self.timeouts.reader_backpressure_timeout_ms)
+        })
+    }
+
+    fn reader_capacity_state(
+        &self,
+        stream_idx: usize,
+        next_slot: usize,
+        positions: &[StdRwLock<HashMap<String, usize>>],
+    ) -> (bool, usize, Option<usize>) {
+        let capacity = self.config.slots_per_stream.max(1);
+        if next_slot <= capacity {
+            return (true, 0, None);
+        }
+        let overwrite_slot = next_slot - capacity;
+        let readers = positions[stream_idx]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let min_consumed = readers.values().copied().min();
+        (
+            min_consumed.is_some_and(|min_consumed| min_consumed >= overwrite_slot),
+            readers.len(),
+            min_consumed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn wait_for_reader_capacity(
         &self,
         stream_id: u64,
         stream_idx: usize,
         next_slot: usize,
-        positions: &Arc<RwLock<Vec<HashMap<String, usize>>>>,
+        positions: &[StdRwLock<HashMap<String, usize>>],
         notifies: &[Arc<Notify>],
         lane: &str,
+        deadline: Option<Instant>,
     ) -> Result<(), String> {
         let capacity = self.config.slots_per_stream.max(1);
         if next_slot <= capacity {
@@ -1103,27 +1135,16 @@ impl UploadResponseService {
         }
 
         let overwrite_slot = next_slot - capacity;
-        let deadline = (self.backpressure == UploadResponseBackpressure::Timed).then(|| {
-            Instant::now() + Duration::from_millis(self.timeouts.reader_backpressure_timeout_ms)
-        });
         loop {
             let notified = notifies[stream_idx].notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.slot_stream_ids[stream_idx].load(Ordering::Acquire) != stream_id {
+            if !self.is_current_slot(stream_id, stream_idx) {
                 return Err(format!("{lane} stream closed: {stream_id}"));
             }
 
-            let (can_append, reader_count, min_consumed) = {
-                let positions = positions.read().await;
-                let readers = &positions[stream_idx];
-                let min_consumed = readers.values().copied().min();
-                (
-                    min_consumed.is_some_and(|min_consumed| min_consumed >= overwrite_slot),
-                    readers.len(),
-                    min_consumed,
-                )
-            };
+            let (can_append, reader_count, min_consumed) =
+                self.reader_capacity_state(stream_idx, next_slot, positions);
             if can_append {
                 return Ok(());
             }
@@ -1151,47 +1172,60 @@ impl UploadResponseService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn append_cache_with_backpressure(
+    async fn append_lane_with_backpressure(
         &self,
         stream_id: u64,
-        stream_idx: usize,
         cache: &ChunkCache,
-        positions: &Arc<RwLock<Vec<HashMap<String, usize>>>>,
+        started: &[AtomicBool],
+        not_started_error: &str,
+        positions: &[StdRwLock<HashMap<String, usize>>],
         notifies: &[Arc<Notify>],
         lane: &str,
         data: Bytes,
     ) -> Result<(), String> {
-        let next_slot = cache
-            .last(stream_idx)
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| format!("{lane} slot index overflow for stream {stream_id}"))?;
-        let bytes = data.len();
-        self.wait_for_reader_capacity(stream_id, stream_idx, next_slot, positions, notifies, lane)
-            .await?;
-        if !self.is_current_slot(stream_id, stream_idx) {
-            return Err(format!("{lane} stream closed: {stream_id}"));
+        let deadline = self.backpressure_deadline();
+        loop {
+            let (stream_idx, slot_guard) = self.lock_stream_slot(stream_id).await?;
+            if !started[stream_idx].load(Ordering::Acquire) {
+                return Err(format!("{not_started_error}: {stream_id}"));
+            }
+            let next_slot = cache
+                .last(stream_idx)
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| format!("{lane} slot index overflow for stream {stream_id}"))?;
+            let (can_append, _, _) = self.reader_capacity_state(stream_idx, next_slot, positions);
+            if !can_append {
+                drop(slot_guard);
+                self.wait_for_reader_capacity(
+                    stream_id, stream_idx, next_slot, positions, notifies, lane, deadline,
+                )
+                .await?;
+                continue;
+            }
+            let bytes = data.len();
+            cache
+                .add(stream_idx, next_slot, data)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !self.is_current_slot(stream_id, stream_idx) {
+                return Err(format!("{lane} stream closed: {stream_id}"));
+            }
+            drop(slot_guard);
+            debug!(
+                stream_id,
+                stream_idx,
+                lane,
+                slot_id = next_slot,
+                bytes,
+                "upload-response slot written"
+            );
+            self.notify_activity();
+            return Ok(());
         }
-        cache
-            .add(stream_idx, next_slot, data)
-            .await
-            .map_err(|e| e.to_string())?;
-        if !self.is_current_slot(stream_id, stream_idx) {
-            return Err(format!("{lane} stream closed: {stream_id}"));
-        }
-        debug!(
-            stream_id,
-            stream_idx,
-            lane,
-            slot_id = next_slot,
-            bytes,
-            "upload-response slot written"
-        );
-        self.notify_activity();
-        Ok(())
     }
 
-    async fn register_stream_reader_at(
+    fn register_stream_reader_at(
         &self,
         stream_idx: usize,
         stream_id: u64,
@@ -1200,16 +1234,16 @@ impl UploadResponseService {
         if !Self::valid_reader_id(worker_id) {
             return None;
         }
-        let mut workers = self.stream_workers.write().await;
+        let mut workers = self.stream_workers[stream_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.is_current_slot(stream_id, stream_idx) {
             return None;
         }
-        if !workers[stream_idx].contains(worker_id)
-            && workers[stream_idx].len() >= MAX_READERS_PER_STREAM
-        {
+        if !workers.contains(worker_id) && workers.len() >= MAX_READERS_PER_STREAM {
             return None;
         }
-        let inserted = workers[stream_idx].insert(worker_id.to_string());
+        let inserted = workers.insert(worker_id.to_string());
         if inserted {
             self.stream_worker_counts[stream_idx].fetch_add(1, Ordering::Relaxed);
         }
@@ -1217,44 +1251,47 @@ impl UploadResponseService {
         Some(inserted)
     }
 
-    async fn register_lane_reader(
+    fn register_lane_reader(
         &self,
         stream_id: u64,
         stream_idx: usize,
         worker_id: &str,
-        positions: &Arc<RwLock<Vec<HashMap<String, usize>>>>,
+        positions: &[StdRwLock<HashMap<String, usize>>],
         notifies: &[Arc<Notify>],
         lane: &str,
     ) -> bool {
-        let mut positions = positions.write().await;
+        let mut positions = positions[stream_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.is_current_slot(stream_id, stream_idx) {
             return false;
         }
-        positions[stream_idx]
-            .entry(worker_id.to_string())
-            .or_insert(0);
+        positions.entry(worker_id.to_string()).or_insert(0);
+        drop(positions);
         debug!(stream_id, worker_id, lane, "Reader registered");
         notifies[stream_idx].notify_waiters();
         true
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn mark_lane_reader_position_at(
+    fn mark_lane_reader_position_at(
         &self,
         stream_idx: usize,
         stream_id: u64,
         worker_id: &str,
         slot_id: usize,
-        positions: &Arc<RwLock<Vec<HashMap<String, usize>>>>,
+        positions: &[StdRwLock<HashMap<String, usize>>],
         notifies: &[Arc<Notify>],
         lane: &str,
     ) -> bool {
         let advanced = {
-            let mut positions = positions.write().await;
+            let mut positions = positions[stream_idx]
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !self.is_current_slot(stream_id, stream_idx) {
                 return false;
             }
-            let Some(position) = positions[stream_idx].get_mut(worker_id) else {
+            let Some(position) = positions.get_mut(worker_id) else {
                 return false;
             };
             if slot_id > *position {
@@ -1295,10 +1332,10 @@ impl UploadResponseService {
         for slot in self.active_stream_slots() {
             let mut stages = BTreeMap::new();
             for (stage_name, lane) in &stage_lanes {
-                let owner = {
-                    let stage_claims = lane.claims.read().await;
-                    stage_claims[slot.stream_idx].clone()
-                };
+                let owner = lane.claims[slot.stream_idx]
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let last = lane.last(slot.stream_idx);
                 if last > 0 || owner.is_some() {
                     stages.insert(stage_name.clone(), StageState { last, owner });
@@ -1345,19 +1382,19 @@ impl UploadResponseService {
     async fn clear_slot_state(&self, stream_idx: usize) {
         self.request_cache.reset_stream_idx(stream_idx);
         self.response_cache.reset_stream_idx(stream_idx);
-        {
-            let mut workers = self.stream_workers.write().await;
-            workers[stream_idx].clear();
-        }
-        {
-            let mut positions = self.request_reader_positions.write().await;
-            positions[stream_idx].clear();
-        }
+        self.stream_workers[stream_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.request_reader_positions[stream_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.request_reader_notifies[stream_idx].notify_waiters();
-        {
-            let mut positions = self.response_reader_positions.write().await;
-            positions[stream_idx].clear();
-        }
+        self.response_reader_positions[stream_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.response_reader_notifies[stream_idx].notify_waiters();
         self.stream_worker_counts[stream_idx].store(0, Ordering::SeqCst);
         self.request_started[stream_idx].store(false, Ordering::SeqCst);
@@ -1369,7 +1406,7 @@ impl UploadResponseService {
             let lanes: Vec<_> = stages.values().cloned().collect();
             drop(stages);
             for lane in lanes {
-                lane.clear_slot_state(stream_idx).await;
+                lane.clear_slot_state(stream_idx);
             }
         }
         {
@@ -1421,12 +1458,14 @@ impl UploadResponseService {
                 Err(_) => return,
             };
             match stream_to_slot.remove(&stream_id) {
-                Some(stream_idx) => stream_idx,
+                Some(stream_idx) => {
+                    self.slot_stream_ids[stream_idx].store(0, Ordering::Release);
+                    stream_idx
+                }
                 None => return,
             }
         };
 
-        self.slot_stream_ids[stream_idx].store(0, Ordering::Release);
         self.notify_activity();
         self.notify_slot_waiters(stream_idx).await;
         let slot_guard = Arc::clone(&self.slot_locks[stream_idx]).lock_owned().await;
@@ -1501,7 +1540,6 @@ impl UploadResponseService {
             return false;
         };
         self.register_stream_reader_at(stream_idx, stream_id, worker_id)
-            .await
             .unwrap_or(false)
     }
 
@@ -1513,23 +1551,18 @@ impl UploadResponseService {
         let Some(stream_idx) = self.stream_idx(stream_id) else {
             return false;
         };
-        let Some(inserted) = self
-            .register_stream_reader_at(stream_idx, stream_id, worker_id)
-            .await
+        let Some(inserted) = self.register_stream_reader_at(stream_idx, stream_id, worker_id)
         else {
             return false;
         };
-        if !self
-            .register_lane_reader(
-                stream_id,
-                stream_idx,
-                worker_id,
-                &self.request_reader_positions,
-                &self.request_reader_notifies,
-                "request",
-            )
-            .await
-        {
+        if !self.register_lane_reader(
+            stream_id,
+            stream_idx,
+            worker_id,
+            &self.request_reader_positions,
+            &self.request_reader_notifies,
+            "request",
+        ) {
             return false;
         }
         inserted
@@ -1548,23 +1581,18 @@ impl UploadResponseService {
         let Ok(lane) = self.get_or_create_stage_lane(stage).await else {
             return false;
         };
-        let Some(inserted) = self
-            .register_stream_reader_at(stream_idx, stream_id, worker_id)
-            .await
+        let Some(inserted) = self.register_stream_reader_at(stream_idx, stream_id, worker_id)
         else {
             return false;
         };
-        if !self
-            .register_lane_reader(
-                stream_id,
-                stream_idx,
-                worker_id,
-                &lane.reader_positions,
-                &lane.reader_notifies,
-                stage,
-            )
-            .await
-        {
+        if !self.register_lane_reader(
+            stream_id,
+            stream_idx,
+            worker_id,
+            &lane.reader_positions,
+            &lane.reader_notifies,
+            stage,
+        ) {
             return false;
         }
         inserted
@@ -1589,7 +1617,6 @@ impl UploadResponseService {
             &self.request_reader_notifies,
             "request",
         )
-        .await
     }
 
     /// Mark a stage-stream slot as consumed by a stage reader.
@@ -1615,7 +1642,6 @@ impl UploadResponseService {
             &lane.reader_notifies,
             stage,
         )
-        .await
     }
 
     /// Register a response-stream reader.
@@ -1628,19 +1654,20 @@ impl UploadResponseService {
         let Some(stream_idx) = self.stream_idx(stream_id) else {
             return false;
         };
-        let mut positions = self.response_reader_positions.write().await;
-        if !self.is_current_slot(stream_id, stream_idx) {
-            return false;
-        }
-        let inserted = if positions[stream_idx].contains_key(reader_id)
-            || positions[stream_idx].len() >= MAX_READERS_PER_STREAM
-        {
-            false
-        } else {
-            positions[stream_idx].insert(reader_id.to_string(), 0);
-            true
+        let inserted = {
+            let mut positions = self.response_reader_positions[stream_idx]
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.is_current_slot(stream_id, stream_idx) {
+                return false;
+            }
+            if positions.contains_key(reader_id) || positions.len() >= MAX_READERS_PER_STREAM {
+                false
+            } else {
+                positions.insert(reader_id.to_string(), 0);
+                true
+            }
         };
-        drop(positions);
         self.response_reader_notifies[stream_idx].notify_waiters();
         inserted
     }
@@ -1664,7 +1691,6 @@ impl UploadResponseService {
             &self.response_reader_notifies,
             "response",
         )
-        .await
     }
 
     /// Remove a response-stream reader and release its retained slots.
@@ -1672,12 +1698,15 @@ impl UploadResponseService {
         let Some(stream_idx) = self.stream_idx(stream_id) else {
             return false;
         };
-        let mut positions = self.response_reader_positions.write().await;
-        if !self.is_current_slot(stream_id, stream_idx) {
-            return false;
-        }
-        let removed = positions[stream_idx].remove(reader_id).is_some();
-        drop(positions);
+        let removed = {
+            let mut positions = self.response_reader_positions[stream_idx]
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.is_current_slot(stream_id, stream_idx) {
+                return false;
+            }
+            positions.remove(reader_id).is_some()
+        };
         self.response_reader_notifies[stream_idx].notify_waiters();
         removed
     }
@@ -1690,9 +1719,10 @@ impl UploadResponseService {
         let Some(stream_idx) = self.stream_idx(stream_id) else {
             return false;
         };
-        let positions = self.response_reader_positions.read().await;
-        let registered = positions[stream_idx].contains_key(reader_id);
-        drop(positions);
+        let registered = self.response_reader_positions[stream_idx]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(reader_id);
         registered && self.is_current_slot(stream_id, stream_idx)
     }
 
@@ -1704,20 +1734,26 @@ impl UploadResponseService {
         let Some(stream_idx) = self.stream_idx(stream_id) else {
             return false;
         };
-        let mut workers = self.stream_workers.write().await;
-        if !self.is_current_slot(stream_id, stream_idx) {
-            return false;
-        }
-        let removed = workers[stream_idx].remove(worker_id);
-        if removed {
-            self.stream_worker_counts[stream_idx].fetch_sub(1, Ordering::Relaxed);
-            debug!(stream_id, worker_id, "Reader unregistered");
-        }
-        drop(workers);
+        let removed = {
+            let mut workers = self.stream_workers[stream_idx]
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.is_current_slot(stream_id, stream_idx) {
+                return false;
+            }
+            let removed = workers.remove(worker_id);
+            if removed {
+                self.stream_worker_counts[stream_idx].fetch_sub(1, Ordering::Relaxed);
+                debug!(stream_id, worker_id, "Reader unregistered");
+            }
+            removed
+        };
         {
-            let mut positions = self.request_reader_positions.write().await;
+            let mut positions = self.request_reader_positions[stream_idx]
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.is_current_slot(stream_id, stream_idx) {
-                positions[stream_idx].remove(worker_id);
+                positions.remove(worker_id);
             }
         }
         self.request_reader_notifies[stream_idx].notify_waiters();
@@ -1726,9 +1762,13 @@ impl UploadResponseService {
             let lanes: Vec<_> = stages.values().cloned().collect();
             drop(stages);
             for lane in lanes {
-                let mut positions = lane.reader_positions.write().await;
-                if self.is_current_slot(stream_id, stream_idx) {
-                    positions[stream_idx].remove(worker_id);
+                {
+                    let mut positions = lane.reader_positions[stream_idx]
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if self.is_current_slot(stream_id, stream_idx) {
+                        positions.remove(worker_id);
+                    }
                 }
                 lane.reader_notifies[stream_idx].notify_waiters();
             }
@@ -1754,9 +1794,10 @@ impl UploadResponseService {
         let Some(stream_idx) = self.stream_idx(stream_id) else {
             return false;
         };
-        let workers = self.stream_workers.read().await;
-        let registered = workers[stream_idx].contains(worker_id);
-        drop(workers);
+        let registered = self.stream_workers[stream_idx]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(worker_id);
         registered && self.is_current_slot(stream_id, stream_idx)
     }
 
@@ -1765,9 +1806,12 @@ impl UploadResponseService {
         let Some(stream_idx) = self.stream_idx(stream_id) else {
             return Vec::new();
         };
-        let workers = self.stream_workers.read().await;
-        let readers = workers[stream_idx].iter().cloned().collect();
-        drop(workers);
+        let readers = self.stream_workers[stream_idx]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
         if self.is_current_slot(stream_id, stream_idx) {
             readers
         } else {
@@ -1780,16 +1824,21 @@ impl UploadResponseService {
         let Some(stream_idx) = self.stream_idx(stream_id) else {
             return;
         };
-        let mut workers = self.stream_workers.write().await;
-        if !self.is_current_slot(stream_id, stream_idx) {
-            return;
-        }
-        workers[stream_idx].clear();
-        drop(workers);
         {
-            let mut positions = self.request_reader_positions.write().await;
+            let mut workers = self.stream_workers[stream_idx]
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.is_current_slot(stream_id, stream_idx) {
+                return;
+            }
+            workers.clear();
+        }
+        {
+            let mut positions = self.request_reader_positions[stream_idx]
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.is_current_slot(stream_id, stream_idx) {
-                positions[stream_idx].clear();
+                positions.clear();
             }
         }
         self.request_reader_notifies[stream_idx].notify_waiters();
@@ -1798,9 +1847,13 @@ impl UploadResponseService {
             let lanes: Vec<_> = stages.values().cloned().collect();
             drop(stages);
             for lane in lanes {
-                let mut positions = lane.reader_positions.write().await;
-                if self.is_current_slot(stream_id, stream_idx) {
-                    positions[stream_idx].clear();
+                {
+                    let mut positions = lane.reader_positions[stream_idx]
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if self.is_current_slot(stream_id, stream_idx) {
+                        positions.clear();
+                    }
                 }
                 lane.reader_notifies[stream_idx].notify_waiters();
             }
@@ -1822,12 +1875,15 @@ impl UploadResponseService {
         let Ok(lane) = self.get_or_create_stage_lane(stage).await else {
             return false;
         };
-        let mut claims = lane.claims.write().await;
+        let mut claim = lane.claims[stream_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.is_current_slot(stream_id, stream_idx) {
             return false;
         }
-        if claims[stream_idx].is_none() {
-            claims[stream_idx] = Some(worker_id.to_string());
+        if claim.is_none() {
+            *claim = Some(worker_id.to_string());
+            drop(claim);
             self.notify_activity();
             debug!(stream_id, stage, worker_id, "Stage claimed");
             true
@@ -1844,12 +1900,15 @@ impl UploadResponseService {
         let Some(lane) = self.get_stage_lane(stage).await else {
             return false;
         };
-        let mut claims = lane.claims.write().await;
+        let mut claim = lane.claims[stream_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.is_current_slot(stream_id, stream_idx) {
             return false;
         }
-        if claims[stream_idx].as_deref() == Some(worker_id) {
-            claims[stream_idx] = None;
+        if claim.as_deref() == Some(worker_id) {
+            *claim = None;
+            drop(claim);
             self.notify_activity();
             debug!(stream_id, stage, worker_id, "Stage released");
             true
@@ -1866,11 +1925,14 @@ impl UploadResponseService {
         let Some(lane) = self.get_stage_lane(stage).await else {
             return;
         };
-        let mut claims = lane.claims.write().await;
+        let mut claim = lane.claims[stream_idx]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.is_current_slot(stream_id, stream_idx) {
             return;
         }
-        claims[stream_idx] = None;
+        *claim = None;
+        drop(claim);
         self.notify_activity();
         debug!(stream_id, stage, "Stage force-released");
     }
@@ -1879,9 +1941,10 @@ impl UploadResponseService {
     pub async fn stage_owner(&self, stream_id: u64, stage: &str) -> Option<String> {
         let stream_idx = self.stream_idx(stream_id)?;
         let lane = self.get_stage_lane(stage).await?;
-        let claims = lane.claims.read().await;
-        let owner = claims[stream_idx].clone();
-        drop(claims);
+        let owner = lane.claims[stream_idx]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         self.is_current_slot(stream_id, stream_idx)
             .then_some(owner)
             .flatten()
@@ -1895,9 +1958,10 @@ impl UploadResponseService {
         let Some(lane) = self.get_stage_lane(stage).await else {
             return false;
         };
-        let claims = lane.claims.read().await;
-        let claimed = claims[stream_idx].is_some();
-        drop(claims);
+        let claimed = lane.claims[stream_idx]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
         claimed && self.is_current_slot(stream_id, stream_idx)
     }
 
@@ -2341,16 +2405,11 @@ impl UploadResponseService {
         if data.is_empty() {
             return Err("request body chunks cannot be empty".to_string());
         }
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
-        if !self.request_started[stream_idx].load(Ordering::Acquire) {
-            return Err(format!(
-                "request headers not written for stream: {stream_id}"
-            ));
-        }
-        self.append_cache_with_backpressure(
+        self.append_lane_with_backpressure(
             stream_id,
-            stream_idx,
             &self.request_cache,
+            &self.request_started,
+            "request headers not written for stream",
             &self.request_reader_positions,
             &self.request_reader_notifies,
             "request",
@@ -2365,16 +2424,11 @@ impl UploadResponseService {
         stream_id: u64,
         control: RequestControl,
     ) -> Result<(), String> {
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
-        if !self.request_started[stream_idx].load(Ordering::Acquire) {
-            return Err(format!(
-                "request headers not written for stream: {stream_id}"
-            ));
-        }
-        self.append_cache_with_backpressure(
+        self.append_lane_with_backpressure(
             stream_id,
-            stream_idx,
             &self.request_cache,
+            &self.request_started,
+            "request headers not written for stream",
             &self.request_reader_positions,
             &self.request_reader_notifies,
             "request",
@@ -2385,16 +2439,11 @@ impl UploadResponseService {
 
     /// Write end marker to request stream
     pub async fn end_request(&self, stream_id: u64) -> Result<(), String> {
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
-        if !self.request_started[stream_idx].load(Ordering::Acquire) {
-            return Err(format!(
-                "request headers not written for stream: {stream_id}"
-            ));
-        }
-        self.append_cache_with_backpressure(
+        self.append_lane_with_backpressure(
             stream_id,
-            stream_idx,
             &self.request_cache,
+            &self.request_started,
+            "request headers not written for stream",
             &self.request_reader_positions,
             &self.request_reader_notifies,
             "request",
@@ -2445,15 +2494,12 @@ impl UploadResponseService {
         if data.is_empty() {
             return Err("stage body chunks cannot be empty".to_string());
         }
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
         let lane = self.get_or_create_stage_lane(stage).await?;
-        if !lane.started[stream_idx].load(Ordering::Acquire) {
-            return Err(format!("stage head not written for stream: {stream_id}"));
-        }
-        self.append_cache_with_backpressure(
+        self.append_lane_with_backpressure(
             stream_id,
-            stream_idx,
             &lane.cache,
+            &lane.started,
+            "stage head not written for stream",
             &lane.reader_positions,
             &lane.reader_notifies,
             stage,
@@ -2469,15 +2515,12 @@ impl UploadResponseService {
         stage: &str,
         control: RequestControl,
     ) -> Result<(), String> {
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
         let lane = self.get_or_create_stage_lane(stage).await?;
-        if !lane.started[stream_idx].load(Ordering::Acquire) {
-            return Err(format!("stage head not written for stream: {stream_id}"));
-        }
-        self.append_cache_with_backpressure(
+        self.append_lane_with_backpressure(
             stream_id,
-            stream_idx,
             &lane.cache,
+            &lane.started,
+            "stage head not written for stream",
             &lane.reader_positions,
             &lane.reader_notifies,
             stage,
@@ -2488,15 +2531,12 @@ impl UploadResponseService {
 
     /// Write end marker to a named stage stream.
     pub async fn end_stage(&self, stream_id: u64, stage: &str) -> Result<(), String> {
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
         let lane = self.get_or_create_stage_lane(stage).await?;
-        if !lane.started[stream_idx].load(Ordering::Acquire) {
-            return Err(format!("stage head not written for stream: {stream_id}"));
-        }
-        self.append_cache_with_backpressure(
+        self.append_lane_with_backpressure(
             stream_id,
-            stream_idx,
             &lane.cache,
+            &lane.started,
+            "stage head not written for stream",
             &lane.reader_positions,
             &lane.reader_notifies,
             stage,
@@ -2505,13 +2545,17 @@ impl UploadResponseService {
         .await
     }
 
-    async fn write_response_at(
+    /// Attempt to write a response slot while holding `slot_locks[stream_idx]` (and
+    /// `response_claims[stream_idx]` when claimed). Returns `Ok(Some(next_slot))` if
+    /// the ring buffer is full and the caller must release locks and wait for reader
+    /// capacity before retrying.
+    async fn try_write_response_locked(
         &self,
         stream_id: u64,
         stream_idx: usize,
         kind: ResponseWriteKind,
-        data: Bytes,
-    ) -> Result<(), String> {
+        data: &Bytes,
+    ) -> Result<Option<usize>, String> {
         if self.response_finished[stream_idx].load(Ordering::Acquire) {
             return Err("response already finished".into());
         }
@@ -2523,7 +2567,7 @@ impl UploadResponseService {
                     ));
                 }
                 self.response_cache
-                    .add(stream_idx, 1, data)
+                    .add(stream_idx, 1, data.clone())
                     .await
                     .map_err(|error| error.to_string())?;
                 if !self.is_current_slot(stream_id, stream_idx) {
@@ -2543,16 +2587,33 @@ impl UploadResponseService {
                         "response headers not written for stream: {stream_id}"
                     ));
                 }
-                self.append_cache_with_backpressure(
+                let next_slot = self
+                    .response_cache
+                    .last(stream_idx)
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| format!("response slot index overflow for stream {stream_id}"))?;
+                let (can_append, _, _) =
+                    self.reader_capacity_state(stream_idx, next_slot, &self.response_reader_positions);
+                if !can_append {
+                    return Ok(Some(next_slot));
+                }
+                let bytes = data.len();
+                self.response_cache
+                    .add(stream_idx, next_slot, data.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !self.is_current_slot(stream_id, stream_idx) {
+                    return Err(format!("response stream closed: {stream_id}"));
+                }
+                debug!(
                     stream_id,
                     stream_idx,
-                    &self.response_cache,
-                    &self.response_reader_positions,
-                    &self.response_reader_notifies,
-                    "response",
-                    data,
-                )
-                .await?;
+                    lane = "response",
+                    slot_id = next_slot,
+                    bytes,
+                    "upload-response slot written"
+                );
             }
             ResponseWriteKind::End => {
                 if !self.response_started[stream_idx].load(Ordering::Acquire) {
@@ -2560,22 +2621,38 @@ impl UploadResponseService {
                         "response headers not written for stream: {stream_id}"
                     ));
                 }
-                self.append_cache_with_backpressure(
+                let next_slot = self
+                    .response_cache
+                    .last(stream_idx)
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| format!("response slot index overflow for stream {stream_id}"))?;
+                let (can_append, _, _) =
+                    self.reader_capacity_state(stream_idx, next_slot, &self.response_reader_positions);
+                if !can_append {
+                    return Ok(Some(next_slot));
+                }
+                self.response_cache
+                    .add(stream_idx, next_slot, Bytes::from_static(END_MARKER))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !self.is_current_slot(stream_id, stream_idx) {
+                    return Err(format!("response stream closed: {stream_id}"));
+                }
+                debug!(
                     stream_id,
                     stream_idx,
-                    &self.response_cache,
-                    &self.response_reader_positions,
-                    &self.response_reader_notifies,
-                    "response",
-                    Bytes::from_static(END_MARKER),
-                )
-                .await?;
+                    lane = "response",
+                    slot_id = next_slot,
+                    bytes = 0,
+                    "upload-response slot written"
+                );
                 self.response_finished[stream_idx].store(true, Ordering::Release);
             }
         }
         self.notify_response_update(stream_idx);
         self.notify_activity();
-        Ok(())
+        Ok(None)
     }
 
     async fn write_claimed_response(
@@ -2586,48 +2663,102 @@ impl UploadResponseService {
         kind: ResponseWriteKind,
         data: Bytes,
     ) -> Result<(), String> {
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
         let supplied_digest = Self::capability_digest(capability);
         let write_digest = kind.digest(&data);
-        let mut claim = self.response_claims[stream_idx].lock().await;
-        let claim = claim
-            .as_mut()
-            .ok_or_else(|| "response capability required".to_string())?;
-        if !bool::from(claim.capability_digest.ct_eq(&supplied_digest)) {
-            return Err("invalid response capability".to_string());
-        }
-        if claim.expires_at <= Instant::now() {
-            return Err("response capability expired".to_string());
-        }
-        if sequence < claim.next_sequence {
-            let retry_matches = claim.last_write.is_some_and(|last| {
-                last.sequence == sequence && bool::from(last.digest.ct_eq(&write_digest))
-            });
-            return if retry_matches {
-                Ok(())
-            } else {
-                Err(format!("conflicting response retry sequence: {sequence}"))
-            };
-        }
-        if sequence != claim.next_sequence {
-            return Err(format!(
-                "unexpected response sequence: {sequence}; expected {}",
-                claim.next_sequence
-            ));
-        }
-        let next_sequence = sequence
-            .checked_add(1)
-            .ok_or_else(|| "response sequence exhausted".to_string())?;
+        let deadline = self.backpressure_deadline();
+        loop {
+            let (stream_idx, slot_guard) = self.lock_stream_slot(stream_id).await?;
+            let mut claim_guard = self.response_claims[stream_idx].lock().await;
+            let claim = claim_guard
+                .as_mut()
+                .ok_or_else(|| "response capability required".to_string())?;
+            if !bool::from(claim.capability_digest.ct_eq(&supplied_digest)) {
+                return Err("invalid response capability".to_string());
+            }
+            if claim.expires_at <= Instant::now() {
+                return Err("response capability expired".to_string());
+            }
+            if sequence < claim.next_sequence {
+                let retry_matches = claim.last_write.is_some_and(|last| {
+                    last.sequence == sequence && bool::from(last.digest.ct_eq(&write_digest))
+                });
+                return if retry_matches {
+                    Ok(())
+                } else {
+                    Err(format!("conflicting response retry sequence: {sequence}"))
+                };
+            }
+            if sequence != claim.next_sequence {
+                return Err(format!(
+                    "unexpected response sequence: {sequence}; expected {}",
+                    claim.next_sequence
+                ));
+            }
+            let next_sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| "response sequence exhausted".to_string())?;
 
-        self.write_response_at(stream_id, stream_idx, kind, data)
-            .await?;
-        claim.next_sequence = next_sequence;
-        claim.last_write = Some(ResponseWriteRecord {
-            sequence,
-            digest: write_digest,
-        });
-        claim.expires_at = Instant::now() + self.response_claim_ttl();
-        Ok(())
+            if let Some(next_slot) = self
+                .try_write_response_locked(stream_id, stream_idx, kind, &data)
+                .await?
+            {
+                drop(claim_guard);
+                drop(slot_guard);
+                self.wait_for_reader_capacity(
+                    stream_id,
+                    stream_idx,
+                    next_slot,
+                    &self.response_reader_positions,
+                    &self.response_reader_notifies,
+                    "response",
+                    deadline,
+                )
+                .await?;
+                continue;
+            }
+            claim.next_sequence = next_sequence;
+            claim.last_write = Some(ResponseWriteRecord {
+                sequence,
+                digest: write_digest,
+            });
+            claim.expires_at = Instant::now() + self.response_claim_ttl();
+            return Ok(());
+        }
+    }
+
+    async fn write_response_direct(
+        &self,
+        stream_id: u64,
+        require_unclaimed: bool,
+        kind: ResponseWriteKind,
+        data: Bytes,
+    ) -> Result<(), String> {
+        let deadline = self.backpressure_deadline();
+        loop {
+            let (stream_idx, slot_guard) = self.lock_stream_slot(stream_id).await?;
+            if require_unclaimed && self.response_claim_required[stream_idx].load(Ordering::Acquire)
+            {
+                return Err("response requires a claimed writer".into());
+            }
+            if let Some(next_slot) = self
+                .try_write_response_locked(stream_id, stream_idx, kind, &data)
+                .await?
+            {
+                drop(slot_guard);
+                self.wait_for_reader_capacity(
+                    stream_id,
+                    stream_idx,
+                    next_slot,
+                    &self.response_reader_positions,
+                    &self.response_reader_notifies,
+                    "response",
+                    deadline,
+                )
+                .await?;
+                continue;
+            }
+            return Ok(());
+        }
     }
 
     async fn write_unclaimed_response(
@@ -2636,12 +2767,7 @@ impl UploadResponseService {
         kind: ResponseWriteKind,
         data: Bytes,
     ) -> Result<(), String> {
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
-        if self.response_claim_required[stream_idx].load(Ordering::Acquire) {
-            return Err("response requires a claimed writer".into());
-        }
-        self.write_response_at(stream_id, stream_idx, kind, data)
-            .await
+        self.write_response_direct(stream_id, true, kind, data).await
     }
 
     /// Write response headers for a stream that has never had a response claim.
@@ -2661,9 +2787,8 @@ impl UploadResponseService {
         stream_id: u64,
         headers: StreamHeaders,
     ) -> Result<(), String> {
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
         let encoded = Bytes::from(encode_frame(&StreamFrame::Headers(headers)));
-        self.write_response_at(stream_id, stream_idx, ResponseWriteKind::Headers, encoded)
+        self.write_response_direct(stream_id, false, ResponseWriteKind::Headers, encoded)
             .await
     }
 
@@ -2697,8 +2822,7 @@ impl UploadResponseService {
         stream_id: u64,
         data: Bytes,
     ) -> Result<(), String> {
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
-        self.write_response_at(stream_id, stream_idx, ResponseWriteKind::Body, data)
+        self.write_response_direct(stream_id, false, ResponseWriteKind::Body, data)
             .await
     }
 
@@ -2727,8 +2851,7 @@ impl UploadResponseService {
 
     /// Bypass response ownership for an adapter with one exclusive writer.
     pub async fn end_response_unchecked(&self, stream_id: u64) -> Result<(), String> {
-        let (stream_idx, _slot_guard) = self.lock_stream_slot(stream_id).await?;
-        self.write_response_at(stream_id, stream_idx, ResponseWriteKind::End, Bytes::new())
+        self.write_response_direct(stream_id, false, ResponseWriteKind::End, Bytes::new())
             .await
     }
 
@@ -5509,10 +5632,120 @@ mod tests {
                 .await
         );
         assert!(!service.register_response_reader(stream_id, "client").await);
-        let positions = service.response_reader_positions.read().await;
-        assert_eq!(positions[stream_idx].get("client"), Some(&5));
+        let positions = service.response_reader_positions[stream_idx]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(positions.get("client"), Some(&5));
         drop(positions);
 
+        upload_stream.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_backpressure_wait_releases_slot_and_claim_locks() {
+        let service = Arc::new(UploadResponseService::new(UploadResponseConfig {
+            num_streams: 1,
+            slots_per_stream: 2,
+            response_timeout_ms: 2_000,
+            ..Default::default()
+        }));
+        let upload_stream = service.open_stream().await.unwrap();
+        let stream_id = upload_stream.stream_id();
+        assert!(service.register_request_reader(stream_id, "worker-1").await);
+        assert!(service.register_response_reader(stream_id, "client-1").await);
+
+        let req_headers = StreamHeaders::Request(StreamRequestHeaders {
+            stream_id,
+            version: http_pack::HttpVersion::Http11,
+            method: b"POST".to_vec(),
+            scheme: None,
+            authority: None,
+            path: b"/duplex".to_vec(),
+            headers: Vec::new(),
+        });
+        service
+            .write_request_headers(stream_id, req_headers)
+            .await
+            .unwrap();
+        // Fills slot 2 (slots_per_stream = 2); next request write blocks on reader progress.
+        service
+            .append_request_body(stream_id, Bytes::from_static(b"req-1"))
+            .await
+            .unwrap();
+
+        let blocked_req_writer = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                service
+                    .append_request_body(stream_id, Bytes::from_static(b"req-2"))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Must NOT deadlock on slot_locks while request writer waits for capacity.
+        let capability = timeout(
+            Duration::from_millis(500),
+            service.try_claim_response_with_capability(stream_id, "worker-1"),
+        )
+        .await
+        .expect("claim response should not block on request backpressure")
+        .unwrap()
+        .expect("response claim capability");
+
+        let resp_headers = StreamHeaders::Response(StreamResponseHeaders {
+            stream_id,
+            version: http_pack::HttpVersion::Http11,
+            status: 200,
+            headers: Vec::new(),
+        });
+        service
+            .write_response_headers_claimed(stream_id, &capability, 1, resp_headers)
+            .await
+            .unwrap();
+        service
+            .append_response_body_claimed(stream_id, &capability, 2, Bytes::from_static(b"resp-1"))
+            .await
+            .unwrap();
+
+        // Next claimed response write blocks on response reader progress; lease renewal must still succeed.
+        let blocked_resp_writer = {
+            let service = Arc::clone(&service);
+            let capability = capability.clone();
+            tokio::spawn(async move {
+                service
+                    .append_response_body_claimed(
+                        stream_id,
+                        &capability,
+                        3,
+                        Bytes::from_static(b"resp-2"),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        timeout(
+            Duration::from_millis(500),
+            service.renew_response_claim(stream_id, &capability),
+        )
+        .await
+        .expect("renew_response_claim should not block on response backpressure")
+        .unwrap();
+
+        assert!(
+            service
+                .mark_request_reader_position(stream_id, "worker-1", 1)
+                .await
+        );
+        assert!(
+            service
+                .mark_response_reader_position(stream_id, "client-1", 1)
+                .await
+        );
+
+        blocked_req_writer.await.unwrap().unwrap();
+        blocked_resp_writer.await.unwrap().unwrap();
         upload_stream.close().await;
     }
 
