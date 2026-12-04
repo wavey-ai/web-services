@@ -5,6 +5,7 @@ use http_pack::{HeaderField, HttpVersion};
 use srt::{AsyncListener, AsyncStream, ListenerCallbackAction, ListenerOption};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::{timeout, Duration};
@@ -13,6 +14,28 @@ use tracing::{debug, error, info};
 const MAX_SRT_PACKET_SIZE: usize = 1316;
 const READ_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LIVE_LATENCY_MS: i32 = 120;
+const DEFAULT_RECEIVE_BUFFER_BYTES: i32 = 36_400_000;
+
+/// Live-mode SRT transport parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SrtLiveConfig {
+    /// TSBPD peer latency in milliseconds (default: 120 ms).
+    pub latency_ms: i32,
+    /// Socket receive buffer size in bytes (default: 36,400,000 bytes).
+    pub receive_buffer_bytes: i32,
+    /// Whether packets past the TSBPD recovery window are dropped (default: true).
+    pub too_late_packet_drop: bool,
+}
+
+impl Default for SrtLiveConfig {
+    fn default() -> Self {
+        Self {
+            latency_ms: DEFAULT_LIVE_LATENCY_MS,
+            receive_buffer_bytes: DEFAULT_RECEIVE_BUFFER_BYTES,
+            too_late_packet_drop: true,
+        }
+    }
+}
 
 /// Auth callback for SRT connections
 /// The stream_id typically contains: "bearer:<token>" or just the stream key
@@ -50,10 +73,41 @@ impl SrtAuth for AllowAllEncrypted {
     }
 }
 
+/// Auth that optionally requires a matching SRT `streamid` and/or fixed passphrase.
+#[derive(Debug, Clone, Default)]
+pub struct AllowStreamId {
+    expected_stream_id: Option<String>,
+    passphrase: Option<String>,
+}
+
+impl AllowStreamId {
+    pub fn new(expected_stream_id: Option<String>, passphrase: Option<String>) -> Self {
+        Self {
+            expected_stream_id,
+            passphrase,
+        }
+    }
+}
+
+impl SrtAuth for AllowStreamId {
+    fn authenticate(&self, stream_id: Option<&str>) -> Option<Option<String>> {
+        if let Some(expected) = &self.expected_stream_id {
+            let actual = stream_id?;
+            if actual.len() != expected.len()
+                || !bool::from(actual.as_bytes().ct_eq(expected.as_bytes()))
+            {
+                return None;
+            }
+        }
+        Some(self.passphrase.clone())
+    }
+}
+
 /// SRT ingest server that feeds into UploadResponseService
 pub struct SrtIngest<A: SrtAuth = AllowAll> {
     service: Arc<UploadResponseService>,
     auth: Arc<A>,
+    live_config: SrtLiveConfig,
 }
 
 impl SrtIngest<AllowAll> {
@@ -61,6 +115,7 @@ impl SrtIngest<AllowAll> {
         Self {
             service,
             auth: Arc::new(AllowAll),
+            live_config: SrtLiveConfig::default(),
         }
     }
 }
@@ -70,7 +125,18 @@ impl<A: SrtAuth> SrtIngest<A> {
         Self {
             service,
             auth: Arc::new(auth),
+            live_config: SrtLiveConfig::default(),
         }
+    }
+
+    pub fn with_live_latency_ms(mut self, latency_ms: i32) -> Self {
+        self.live_config.latency_ms = latency_ms.max(0);
+        self
+    }
+
+    pub fn with_live_config(mut self, live_config: SrtLiveConfig) -> Self {
+        self.live_config = live_config;
+        self
     }
 
     /// Start the SRT listener on the given address
@@ -99,6 +165,7 @@ impl<A: SrtAuth> SrtIngest<A> {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(());
         let service = self.service;
         let auth = self.auth;
+        let live_config = self.live_config;
 
         let auth_clone = Arc::clone(&auth);
 
@@ -107,8 +174,8 @@ impl<A: SrtAuth> SrtIngest<A> {
             vec![
                 ListenerOption::TimestampBasedPacketDeliveryMode(false),
                 ListenerOption::TooLatePacketDrop(false),
-                ListenerOption::ReceiveBufferSize(36400000),
-                ListenerOption::SendBufferSize(36400000),
+                ListenerOption::ReceiveBufferSize(live_config.receive_buffer_bytes),
+                ListenerOption::SendBufferSize(live_config.receive_buffer_bytes),
                 ListenerOption::PeerLatency(0),
             ]
         } else {
@@ -117,9 +184,9 @@ impl<A: SrtAuth> SrtIngest<A> {
             // corrupt an MPEG-TS byte stream when packets are retransmitted.
             vec![
                 ListenerOption::TimestampBasedPacketDeliveryMode(true),
-                ListenerOption::TooLatePacketDrop(true),
-                ListenerOption::ReceiveBufferSize(36400000),
-                ListenerOption::PeerLatency(DEFAULT_LIVE_LATENCY_MS),
+                ListenerOption::TooLatePacketDrop(live_config.too_late_packet_drop),
+                ListenerOption::ReceiveBufferSize(live_config.receive_buffer_bytes),
+                ListenerOption::PeerLatency(live_config.latency_ms),
             ]
         };
 
@@ -335,7 +402,7 @@ fn is_srt_peer_closed_error(error: &std::io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_srt_peer_closed_error;
+    use super::{is_srt_peer_closed_error, AllowStreamId, SrtAuth, SrtLiveConfig};
     use std::io;
 
     #[test]
@@ -348,5 +415,27 @@ mod tests {
     fn leaves_other_srt_errors_as_errors() {
         let error = io::Error::other("srt_recv error: 1001 (errno = 0)");
         assert!(!is_srt_peer_closed_error(&error));
+    }
+
+    #[test]
+    fn allow_stream_id_enforces_expected_id_and_passphrase() {
+        let auth = AllowStreamId::new(Some("live/1".to_owned()), Some("secret-pass".to_owned()));
+        assert_eq!(auth.authenticate(Some("live/1")), Some(Some("secret-pass".to_owned())));
+        assert_eq!(auth.authenticate(Some("live/2")), None);
+        assert_eq!(auth.authenticate(None), None);
+
+        let open_encrypted = AllowStreamId::new(None, Some("secret-pass".to_owned()));
+        assert_eq!(open_encrypted.authenticate(None), Some(Some("secret-pass".to_owned())));
+
+        let open_clear = AllowStreamId::new(None, None);
+        assert_eq!(open_clear.authenticate(Some("anything")), Some(None));
+    }
+
+    #[test]
+    fn srt_live_config_defaults_match_live_window() {
+        let cfg = SrtLiveConfig::default();
+        assert_eq!(cfg.latency_ms, 120);
+        assert_eq!(cfg.receive_buffer_bytes, 36_400_000);
+        assert!(cfg.too_late_packet_drop);
     }
 }

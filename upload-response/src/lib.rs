@@ -61,7 +61,7 @@ pub(crate) const RESPONSE_WATCHER_READER_ID: &str = "__upload_response_watcher";
 #[cfg(feature = "srt")]
 mod srt;
 #[cfg(feature = "srt")]
-pub use srt::{AllowAll, AllowAllEncrypted, SrtAuth, SrtIngest};
+pub use srt::{AllowAll, AllowAllEncrypted, AllowStreamId, SrtAuth, SrtIngest, SrtLiveConfig};
 
 #[cfg(feature = "rist")]
 mod rist;
