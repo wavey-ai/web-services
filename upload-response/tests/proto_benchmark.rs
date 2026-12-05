@@ -2842,7 +2842,7 @@ async fn run_webrtc_upload_test_high_throughput(
     for chunk in data.chunks(CHUNK_SIZE) {
         socket
             .channel_mut(0)
-            .send(chunk.to_vec().into_boxed_slice(), peer);
+            .send(Bytes::copy_from_slice(chunk), peer);
     }
 
     // Close socket to signal end of transmission

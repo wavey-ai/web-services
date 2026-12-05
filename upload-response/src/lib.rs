@@ -81,6 +81,14 @@ mod webrtc;
 #[cfg(feature = "webrtc")]
 pub use webrtc::{AllowAllWebRtc, WebRtcAuth, WebRtcIngest};
 
+#[cfg(feature = "webrtc")]
+mod whep;
+#[cfg(feature = "webrtc")]
+pub use whep::{
+    AllowAllWhep, BroadcastStats, EdgeHubConfig, EdgeHubError, EdgePeerId, WebRtcEdgeHub,
+    WebRtcEdgeWhep, WhepAnswer, WhepAuth,
+};
+
 mod tcp;
 pub use tcp::{AllowAllTcp, RequireClientCert, TcpAuth, TcpIngest};
 

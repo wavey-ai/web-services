@@ -468,6 +468,7 @@ dependencies = [
  "tracing",
  "wavey-rist",
  "wavey-srt",
+ "webrtc",
  "xxhash-rust",
 ]
 
@@ -2966,6 +2967,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "matchbox_protocol"
+version = "0.13.0"
+source = "git+https://github.com/wavey-ai/matchbox.git?rev=89c01105c7b0c297a719096eb0d05b9e5ee10ddc#89c01105c7b0c297a719096eb0d05b9e5ee10ddc"
+dependencies = [
+ "cfg-if",
+ "derive_more",
+ "serde",
+ "uuid",
+]
+
+[[package]]
 name = "matchbox_signaling"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2975,7 +2987,7 @@ dependencies = [
  "axum",
  "futures",
  "hyper",
- "matchbox_protocol",
+ "matchbox_protocol 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -2989,8 +3001,7 @@ dependencies = [
 [[package]]
 name = "matchbox_socket"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8897d628382e4d870b37f518723ca8862f7eca6f99352cd489951d4ea35bb1c2"
+source = "git+https://github.com/wavey-ai/matchbox.git?rev=89c01105c7b0c297a719096eb0d05b9e5ee10ddc#89c01105c7b0c297a719096eb0d05b9e5ee10ddc"
 dependencies = [
  "async-compat",
  "async-trait",
@@ -3004,12 +3015,13 @@ dependencies = [
  "futures-util",
  "js-sys",
  "log",
- "matchbox_protocol",
+ "matchbox_protocol 0.13.0 (git+https://github.com/wavey-ai/matchbox.git?rev=89c01105c7b0c297a719096eb0d05b9e5ee10ddc)",
  "once_cell",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
  "thiserror 2.0.20",
+ "tokio",
  "tokio-util 0.7.19",
  "wasm-bindgen",
  "wasm-bindgen-futures",

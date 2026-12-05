@@ -165,7 +165,7 @@ impl<A: WebRtcAuth> WebRtcIngest<A> {
                                             Ok(Ok(Ok(cached))) => {
                                                 debug!(stream_id, status = ?cached.status, len = cached.body.len(), "Sending WebRTC response");
                                                 socket.channel_mut(CHANNEL_ID).send(
-                                                    cached.body.to_vec().into_boxed_slice(),
+                                                    cached.body,
                                                     peer,
                                                 );
                                             }
