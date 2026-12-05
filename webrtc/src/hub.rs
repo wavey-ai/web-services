@@ -246,10 +246,12 @@ impl WebRtcEdgeHub {
         let peer_id = EdgePeerId(self.next_id.fetch_add(1, Ordering::Relaxed));
 
         let bound = self.mux.local_addr();
-        let mut se_builder = SettingEngineBuilder::new().with_lite(self.cfg.ice_lite);
-        if self.cfg.include_loopback || bound.ip().is_loopback() {
-            se_builder = se_builder.with_include_loopback_candidate(true);
-        }
+        // The internal probe socket always binds loopback (`127.0.0.1:0` / `[::1]:0`) so
+        // loopback gathering must stay enabled; when `public_ips` is set, NAT 1:1 rewrites
+        // the advertised host candidate IP to the configured public edge address(es).
+        let mut se_builder = SettingEngineBuilder::new()
+            .with_lite(self.cfg.ice_lite)
+            .with_include_loopback_candidate(true);
         if !self.cfg.public_ips.is_empty() {
             se_builder = se_builder
                 .with_nat_1to1_ips(self.cfg.public_ips.clone(), RTCIceCandidateType::Host);
@@ -311,15 +313,33 @@ impl WebRtcEdgeHub {
             mux_guard.register_ufrag(ufrag);
         }
 
-        // Rewrite internal probe port to the real shared UDP mux port in advertised host candidates
+        // Rewrite internal probe address/port to the real shared UDP mux port (and public IP if configured)
         let probe_port = mux_guard.probe_port();
         let mux_port = bound.port();
+        let probe_ip_str = probe_addr.ip().to_string();
+        let advertised_ip = self
+            .cfg
+            .public_ips
+            .first()
+            .cloned()
+            .unwrap_or_else(|| {
+                if bound.ip().is_unspecified() {
+                    probe_ip_str.clone()
+                } else {
+                    bound.ip().to_string()
+                }
+            });
         let mut answer_sdp = local_desc.sdp.replace("a=ice-lite:ice-lite", "a=ice-lite");
-        if probe_port != 0 && probe_port != mux_port {
-            answer_sdp = answer_sdp.replace(
-                &format!(" {probe_port} typ host"),
-                &format!(" {mux_port} typ host"),
-            );
+        if probe_port != 0 {
+            let from = format!(" {probe_ip_str} {probe_port} typ host");
+            let to = format!(" {advertised_ip} {mux_port} typ host");
+            answer_sdp = answer_sdp.replace(&from, &to);
+            if probe_port != mux_port {
+                answer_sdp = answer_sdp.replace(
+                    &format!(" {probe_port} typ host"),
+                    &format!(" {mux_port} typ host"),
+                );
+            }
         }
 
         if let Ok(mut guard) = self.peers.write() {

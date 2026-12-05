@@ -286,4 +286,32 @@ mod tests {
         pc.close().await.unwrap();
         whep.hub().shutdown().await;
     }
+
+    #[tokio::test]
+    async fn wildcard_bind_with_nat_1to1_public_ip_advertises_public_mux_candidate() {
+        let hub = WebRtcEdgeHub::bind(EdgeHubConfig {
+            udp_mux_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            public_ips: vec!["45.33.70.167".to_string()],
+            ice_lite: true,
+            ..Default::default()
+        })
+        .await
+        .expect("bind wildcard hub");
+
+        let mux_port = hub.local_udp_addr().port();
+        let (_pc, _dc, offer_sdp, _open, _msg) = make_client_peer().await;
+        let ans = hub
+            .accept_whep_offer("2001", &offer_sdp, |_, _| {})
+            .await
+            .expect("accept offer");
+
+        assert!(ans.answer_sdp.contains("a=ice-lite"));
+        assert!(
+            ans.answer_sdp
+                .contains(&format!(" 45.33.70.167 {mux_port} typ host")),
+            "expected public IP 45.33.70.167 on mux port {mux_port}, got:\n{}",
+            ans.answer_sdp
+        );
+        hub.shutdown().await;
+    }
 }
