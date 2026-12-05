@@ -81,10 +81,8 @@ mod webrtc;
 #[cfg(feature = "webrtc")]
 pub use webrtc::{AllowAllWebRtc, WebRtcAuth, WebRtcIngest};
 
-#[cfg(feature = "webrtc")]
-mod whep;
-#[cfg(feature = "webrtc")]
-pub use whep::{
+#[cfg(any(feature = "whep", feature = "webrtc"))]
+pub use av_webrtc::{
     AllowAllWhep, BroadcastStats, EdgeHubConfig, EdgeHubError, EdgePeerId, WebRtcEdgeHub,
     WebRtcEdgeWhep, WhepAnswer, WhepAuth,
 };

@@ -1,0 +1,20 @@
+[package]
+name = "av-webrtc"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+description = "ICE-Lite single-port UDP-muxed WebRTC WHEP datagram edge hub for Wavey media"
+
+[lib]
+name = "av_webrtc"
+
+[dependencies]
+async-trait = "0.1.88"
+bytes = "1.11.1"
+http = "1"
+thiserror = "2"
+tokio = { version = "1.52.3", features = ["full"] }
+tracing = "0.1.40"
+web-service = { package = "av-web-service", path = "../web-service" }
+webrtc = { version = "0.21", default-features = false, features = ["runtime-tokio", "crypto-ring"] }

@@ -5,6 +5,7 @@ members = [
     "hls",
     "chunks",
     "upload-response",
+    "webrtc",
     "examples/obs-rist-llhls",
 ]
 resolver = "3"

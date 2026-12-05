@@ -14,7 +14,8 @@ default = ["tcp"]
 srt = ["dep:srt"]
 rist = ["dep:rist"]
 rist-pure = ["dep:rist-core-pure", "dep:rist-mio-pure", "dep:mio"]
-webrtc = ["dep:matchbox_socket", "dep:futures-timer", "dep:futures"]
+webrtc = ["dep:av-webrtc", "dep:matchbox_socket", "dep:futures-timer", "dep:futures"]
+whep = ["dep:av-webrtc"]
 tcp = []
 udp-fec = ["dep:raptorq-datagram-fec", "raptorq-datagram-fec/udp"]
 
@@ -48,8 +49,9 @@ rist-core-pure = { package = "rist-core", git = "https://github.com/wavey-ai/ris
 rist-mio-pure = { package = "rist-mio", git = "https://github.com/wavey-ai/rist-rs.git", rev = "7fb6a17d4aaeea1880ea4d64d06ef46de5297ee7", optional = true }
 mio = { version = "1", features = ["os-poll"], optional = true }
 
-# WebRTC Data Channels (optional)
-matchbox_socket = { git = "https://github.com/wavey-ai/matchbox.git", rev = "89c01105c7b0c297a719096eb0d05b9e5ee10ddc", optional = true }
+# WebRTC Edge WHEP (standalone, zero matchbox/smol) + legacy P2P WebRTC ingest
+av-webrtc = { path = "../webrtc", optional = true }
+matchbox_socket = { git = "https://github.com/wavey-ai/matchbox.git", rev = "1bd62685385bf48183c791840e38447023ac5f4d", optional = true }
 futures-timer = { version = "3", optional = true }
 futures = { version = "0.3", optional = true }
 
@@ -77,7 +79,6 @@ rustls-pemfile = "2"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 # WebRTC testing
-matchbox_signaling = "0.13.0"
+matchbox_signaling = { git = "https://github.com/wavey-ai/matchbox.git", rev = "1bd62685385bf48183c791840e38447023ac5f4d" }
 futures-timer = "3"
 rcgen = "0.13"
-webrtc = "0.14"
