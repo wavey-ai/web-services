@@ -43,7 +43,7 @@ pub struct EdgeHubConfig {
     pub max_peers: usize,
     /// Bounded outbound datagram queue per peer (dropped without blocking on congestion).
     pub per_peer_queue: usize,
-    /// Per-DataChannel SCTP send buffer limit in bytes (default 256 KiB for low-latency UDP).
+    /// Per-DataChannel SCTP send buffer limit in bytes (default 1 MiB for 4K keyframes / bursts).
     pub send_buffer_limit_bytes: usize,
     /// Size of `webrtc` dedicated reactor thread pool (0 = ambient Tokio runtime).
     pub reactor_pool_size: usize,
@@ -59,8 +59,8 @@ impl Default for EdgeHubConfig {
             ice_lite: true,
             include_loopback: false,
             max_peers: 4096,
-            per_peer_queue: 64,
-            send_buffer_limit_bytes: 256 * 1024,
+            per_peer_queue: 512,
+            send_buffer_limit_bytes: 1024 * 1024,
             reactor_pool_size: 0,
             gather_timeout: Duration::from_millis(500),
         }
@@ -111,12 +111,105 @@ struct PeerHandle {
     _mux_guard: PeerMuxHandle,
 }
 
+type StreamPeerList = Vec<(EdgePeerId, mpsc::Sender<Bytes>)>;
+
+/// Synchronized peer registry maintaining both `O(1)` lookup by [`EdgePeerId`] and
+/// per-stream peer lists so `stream_peer_count` is `O(1)` and `broadcast` touches only
+/// peers subscribed to the target stream.
+///
+/// Lock order invariant: mutators always acquire `peers` before `by_stream`; readers lock
+/// only one map at a time.
+#[derive(Default)]
+struct PeerRegistry {
+    peers: RwLock<HashMap<EdgePeerId, PeerHandle>>,
+    by_stream: RwLock<HashMap<String, StreamPeerList>>,
+}
+
+impl PeerRegistry {
+    fn insert(&self, peer_id: EdgePeerId, handle: PeerHandle) {
+        let stream_id = handle.stream_id.clone();
+        let tx = handle.tx.clone();
+        if let Ok(mut peers) = self.peers.write() {
+            peers.insert(peer_id, handle);
+            if let Ok(mut by_stream) = self.by_stream.write() {
+                by_stream.entry(stream_id).or_default().push((peer_id, tx));
+            }
+        }
+    }
+
+    fn remove(&self, peer_id: EdgePeerId) -> Option<PeerHandle> {
+        let mut peers = self.peers.write().ok()?;
+        let removed = peers.remove(&peer_id)?;
+        if let Ok(mut by_stream) = self.by_stream.write()
+            && let Some(list) = by_stream.get_mut(&removed.stream_id)
+        {
+            if let Some(pos) = list.iter().position(|(id, _)| *id == peer_id) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                by_stream.remove(&removed.stream_id);
+            }
+        }
+        Some(removed)
+    }
+
+    fn drain_all(&self) -> Vec<PeerHandle> {
+        let Ok(mut peers) = self.peers.write() else {
+            return Vec::new();
+        };
+        let handles: Vec<PeerHandle> = peers.drain().map(|(_, v)| v).collect();
+        if let Ok(mut by_stream) = self.by_stream.write() {
+            by_stream.clear();
+        }
+        handles
+    }
+
+    fn peer_count(&self) -> usize {
+        self.peers.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn stream_peer_count(&self, stream_id: &str) -> usize {
+        self.by_stream
+            .read()
+            .ok()
+            .and_then(|g| g.get(stream_id).map(Vec::len))
+            .unwrap_or(0)
+    }
+
+    fn broadcast(&self, stream_id: &str, payload: Bytes) -> BroadcastStats {
+        let mut stats = BroadcastStats::default();
+        let Ok(guard) = self.by_stream.read() else {
+            return stats;
+        };
+        let Some(list) = guard.get(stream_id) else {
+            return stats;
+        };
+        for (_, tx) in list {
+            stats.peers += 1;
+            match tx.try_send(payload.clone()) {
+                Ok(()) => stats.queued += 1,
+                Err(_) => stats.dropped_congested += 1,
+            }
+        }
+        stats
+    }
+
+    fn send_to(&self, peer_id: EdgePeerId, payload: Bytes) -> bool {
+        let Ok(guard) = self.peers.read() else {
+            return false;
+        };
+        guard
+            .get(&peer_id)
+            .is_some_and(|h| h.tx.try_send(payload).is_ok())
+    }
+}
+
 struct EdgePeerHandler {
     peer_id: EdgePeerId,
     gather_done: watch::Sender<bool>,
     rx_slot: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<Bytes>>>>,
     on_inbound: Arc<dyn Fn(EdgePeerId, Bytes) + Send + Sync>,
-    peers: Arc<RwLock<HashMap<EdgePeerId, PeerHandle>>>,
+    registry: Arc<PeerRegistry>,
 }
 
 #[async_trait]
@@ -134,11 +227,7 @@ impl PeerConnectionEventHandler for EdgePeerHandler {
                 | RTCPeerConnectionState::Closed
                 | RTCPeerConnectionState::Disconnected
         ) {
-            let removed = self
-                .peers
-                .write()
-                .ok()
-                .and_then(|mut g| g.remove(&self.peer_id));
+            let removed = self.registry.remove(self.peer_id);
             if let Some(handle) = removed {
                 let _ = handle.pc.close().await;
             }
@@ -148,7 +237,7 @@ impl PeerConnectionEventHandler for EdgePeerHandler {
     async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
         let maybe_rx = self.rx_slot.lock().await.take();
         let on_inbound = Arc::clone(&self.on_inbound);
-        let peers = Arc::clone(&self.peers);
+        let registry = Arc::clone(&self.registry);
         let peer_id = self.peer_id;
 
         // Spawn writer loop forwarding bounded `Bytes` datagrams via non-blocking `try_send`.
@@ -156,7 +245,9 @@ impl PeerConnectionEventHandler for EdgePeerHandler {
             let dc_writer = Arc::clone(&dc);
             tokio::spawn(async move {
                 while let Some(pkt) = rx.recv().await {
-                    let buf = BytesMut::from(pkt.as_ref());
+                    let buf = pkt
+                        .try_into_mut()
+                        .unwrap_or_else(|shared| BytesMut::from(shared.as_ref()));
                     match dc_writer.try_send(buf).await {
                         Ok(()) => {}
                         Err(webrtc::error::Error::ErrSendBufferFull) => {
@@ -176,9 +267,7 @@ impl PeerConnectionEventHandler for EdgePeerHandler {
                         on_inbound(peer_id, msg.data.freeze());
                     }
                     DataChannelEvent::OnClose => {
-                        if let Ok(mut g) = peers.write() {
-                            g.remove(&peer_id);
-                        }
+                        let _ = registry.remove(peer_id);
                         break;
                     }
                     _ => {}
@@ -194,7 +283,7 @@ pub struct WebRtcEdgeHub {
     cfg: EdgeHubConfig,
     mux: SharedUdpMux,
     next_id: Arc<AtomicU64>,
-    peers: Arc<RwLock<HashMap<EdgePeerId, PeerHandle>>>,
+    registry: Arc<PeerRegistry>,
 }
 
 impl WebRtcEdgeHub {
@@ -205,7 +294,7 @@ impl WebRtcEdgeHub {
             cfg,
             mux,
             next_id: Arc::new(AtomicU64::new(1)),
-            peers: Arc::new(RwLock::new(HashMap::new())),
+            registry: Arc::new(PeerRegistry::default()),
         })
     }
 
@@ -216,15 +305,12 @@ impl WebRtcEdgeHub {
 
     /// Returns total connected peers across all streams.
     pub fn peer_count(&self) -> usize {
-        self.peers.read().map(|g| g.len()).unwrap_or(0)
+        self.registry.peer_count()
     }
 
-    /// Returns connected peers subscribed to `stream_id`.
+    /// Returns connected peers subscribed to `stream_id` in `O(1)` time.
     pub fn stream_peer_count(&self, stream_id: &str) -> usize {
-        self.peers
-            .read()
-            .map(|g| g.values().filter(|p| p.stream_id == stream_id).count())
-            .unwrap_or(0)
+        self.registry.stream_peer_count(stream_id)
     }
 
     /// Accepts a browser WHEP SDP offer (`POST /rtc/{stream}`), attaches a bounded non-blocking
@@ -265,7 +351,7 @@ impl WebRtcEdgeHub {
             gather_done: gather_tx,
             rx_slot: Arc::new(tokio::sync::Mutex::new(Some(rx))),
             on_inbound: Arc::new(on_inbound),
-            peers: Arc::clone(&self.peers),
+            registry: Arc::clone(&self.registry),
         });
 
         let (peer_runtime, mux_guard) = self.mux.new_peer_runtime(256);
@@ -342,17 +428,15 @@ impl WebRtcEdgeHub {
             }
         }
 
-        if let Ok(mut guard) = self.peers.write() {
-            guard.insert(
-                peer_id,
-                PeerHandle {
-                    stream_id,
-                    tx,
-                    pc: Arc::clone(&pc),
-                    _mux_guard: mux_guard,
-                },
-            );
-        }
+        self.registry.insert(
+            peer_id,
+            PeerHandle {
+                stream_id,
+                tx,
+                pc: Arc::clone(&pc),
+                _mux_guard: mux_guard,
+            },
+        );
 
         Ok(WhepAnswer {
             peer_id,
@@ -363,36 +447,17 @@ impl WebRtcEdgeHub {
     /// Zero-copy non-blocking broadcast of a [`Bytes`] datagram to every listener of `stream_id`.
     /// Never awaits; drops for any peer whose bounded queue is full.
     pub fn broadcast(&self, stream_id: &str, payload: Bytes) -> BroadcastStats {
-        let mut stats = BroadcastStats::default();
-        let Ok(guard) = self.peers.read() else {
-            return stats;
-        };
-        for handle in guard.values() {
-            if handle.stream_id != stream_id {
-                continue;
-            }
-            stats.peers += 1;
-            match handle.tx.try_send(payload.clone()) {
-                Ok(()) => stats.queued += 1,
-                Err(_) => stats.dropped_congested += 1,
-            }
-        }
-        stats
+        self.registry.broadcast(stream_id, payload)
     }
 
     /// Sends one datagram to a specific peer without blocking.
     pub fn send_to(&self, peer_id: EdgePeerId, payload: Bytes) -> bool {
-        let Ok(guard) = self.peers.read() else {
-            return false;
-        };
-        guard
-            .get(&peer_id)
-            .is_some_and(|h| h.tx.try_send(payload).is_ok())
+        self.registry.send_to(peer_id, payload)
     }
 
     /// Disconnects and removes a peer.
     pub async fn remove_peer(&self, peer_id: EdgePeerId) {
-        let removed = self.peers.write().ok().and_then(|mut g| g.remove(&peer_id));
+        let removed = self.registry.remove(peer_id);
         if let Some(handle) = removed {
             let _ = handle.pc.close().await;
         }
@@ -400,14 +465,22 @@ impl WebRtcEdgeHub {
 
     /// Closes all active peer connections and stops the shared UDP mux task cleanly.
     pub async fn shutdown(&self) {
-        let handles: Vec<PeerHandle> = self
-            .peers
-            .write()
-            .map(|mut g| g.drain().map(|(_, v)| v).collect())
-            .unwrap_or_default();
+        let handles = self.registry.drain_all();
         for h in handles {
             let _ = h.pc.close().await;
         }
         self.mux.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_edge_hub_config_sizes_queues_for_4k_bursts() {
+        let cfg = EdgeHubConfig::default();
+        assert_eq!(cfg.per_peer_queue, 512);
+        assert_eq!(cfg.send_buffer_limit_bytes, 1024 * 1024);
     }
 }

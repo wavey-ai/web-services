@@ -314,4 +314,107 @@ mod tests {
         );
         hub.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn by_stream_index_updates_cleanly_on_connect_broadcast_and_disconnect() {
+        let hub = WebRtcEdgeHub::bind(EdgeHubConfig {
+            udp_mux_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ice_lite: true,
+            ..Default::default()
+        })
+        .await
+        .expect("bind hub");
+
+        assert_eq!(hub.peer_count(), 0);
+        assert_eq!(hub.stream_peer_count("stream-a"), 0);
+        assert_eq!(hub.broadcast("stream-a", Bytes::from_static(b"empty")).peers, 0);
+
+        let (pc1, _dc1, offer1, open1, rx1) = make_client_peer().await;
+        let (pc2, _dc2, offer2, open2, rx2) = make_client_peer().await;
+        let (pc3, _dc3, offer3, open3, rx3) = make_client_peer().await;
+
+        let ans1 = hub.accept_whep_offer("stream-a", &offer1, |_, _| {}).await.unwrap();
+        let ans2 = hub.accept_whep_offer("stream-a", &offer2, |_, _| {}).await.unwrap();
+        let ans3 = hub.accept_whep_offer("stream-b", &offer3, |_, _| {}).await.unwrap();
+
+        assert_eq!(hub.peer_count(), 3);
+        assert_eq!(hub.stream_peer_count("stream-a"), 2);
+        assert_eq!(hub.stream_peer_count("stream-b"), 1);
+        assert_eq!(hub.stream_peer_count("stream-c"), 0);
+
+        pc1.set_remote_description(RTCSessionDescription::answer(ans1.answer_sdp).unwrap())
+            .await
+            .unwrap();
+        pc2.set_remote_description(RTCSessionDescription::answer(ans2.answer_sdp).unwrap())
+            .await
+            .unwrap();
+        pc3.set_remote_description(RTCSessionDescription::answer(ans3.answer_sdp).unwrap())
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), open1)
+            .await
+            .expect("peer 1 open")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), open2)
+            .await
+            .expect("peer 2 open")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), open3)
+            .await
+            .expect("peer 3 open")
+            .unwrap();
+
+        let payload_a = Bytes::from_static(b"WRQ1-stream-a");
+        let stats_a = hub.broadcast("stream-a", payload_a.clone());
+        assert_eq!(stats_a.peers, 2);
+        assert_eq!(stats_a.queued, 2);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), rx1).await.unwrap().unwrap(),
+            payload_a
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), rx2).await.unwrap().unwrap(),
+            payload_a
+        );
+
+        // Removing peer 1 leaves stream-a with 1 peer and stream-b untouched.
+        hub.remove_peer(ans1.peer_id).await;
+        assert_eq!(hub.peer_count(), 2);
+        assert_eq!(hub.stream_peer_count("stream-a"), 1);
+        assert_eq!(hub.stream_peer_count("stream-b"), 1);
+        let stats_a_after_one = hub.broadcast("stream-a", Bytes::from_static(b"WRQ1-a-2"));
+        assert_eq!(stats_a_after_one.peers, 1);
+        assert_eq!(stats_a_after_one.queued, 1);
+
+        // Removing peer 2 empties stream-a completely.
+        hub.remove_peer(ans2.peer_id).await;
+        assert_eq!(hub.peer_count(), 1);
+        assert_eq!(hub.stream_peer_count("stream-a"), 0);
+        assert_eq!(hub.stream_peer_count("stream-b"), 1);
+        assert_eq!(
+            hub.broadcast("stream-a", Bytes::from_static(b"WRQ1-a-3")).peers,
+            0
+        );
+
+        // Stream-b still receives cleanly before disconnect.
+        let payload_b = Bytes::from_static(b"WRQ1-stream-b");
+        let stats_b = hub.broadcast("stream-b", payload_b.clone());
+        assert_eq!(stats_b.peers, 1);
+        assert_eq!(stats_b.queued, 1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), rx3).await.unwrap().unwrap(),
+            payload_b
+        );
+
+        // Removing peer 3 empties the hub completely.
+        hub.remove_peer(ans3.peer_id).await;
+        assert_eq!(hub.peer_count(), 0);
+        assert_eq!(hub.stream_peer_count("stream-b"), 0);
+
+        pc1.close().await.unwrap();
+        pc2.close().await.unwrap();
+        pc3.close().await.unwrap();
+        hub.shutdown().await;
+    }
 }

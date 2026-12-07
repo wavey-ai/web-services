@@ -11,11 +11,11 @@ use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, futures::OwnedNotified, mpsc, watch};
 use webrtc::runtime::{
     AsyncInterval, AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, JoinHandle, RecvMeta, Runtime,
     TokioRuntime, Transmit,
@@ -23,6 +23,35 @@ use webrtc::runtime::{
 
 const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 const STUN_ATTR_USERNAME: u16 = 0x0006;
+const UDP_MUX_SOCKET_BUFFER_CANDIDATES: [usize; 5] = [
+    16 * 1024 * 1024,
+    8 * 1024 * 1024,
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+];
+
+fn bind_shared_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    for size in UDP_MUX_SOCKET_BUFFER_CANDIDATES {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in UDP_MUX_SOCKET_BUFFER_CANDIDATES {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_socket)
+}
 
 #[derive(Clone)]
 pub(crate) struct SharedUdpMux {
@@ -34,13 +63,17 @@ struct SharedUdpMuxInner {
     local_addr: SocketAddr,
     by_ufrag: RwLock<HashMap<String, mpsc::Sender<(Vec<u8>, SocketAddr)>>>,
     by_addr: RwLock<HashMap<SocketAddr, (String, mpsc::Sender<(Vec<u8>, SocketAddr)>)>>,
+    /// Broadcasts socket writability to every peer waiting after `WouldBlock`.
+    writable_notify: Arc<Notify>,
+    /// Signals the single background writable watcher when any peer hits `WouldBlock`.
+    need_writable: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl SharedUdpMux {
-    /// Binds one shared UDP socket and starts the background demux loop.
+    /// Binds one shared UDP socket and starts the background demux and write-readiness loops.
     pub(crate) async fn bind(addr: SocketAddr) -> io::Result<Self> {
-        let socket = Arc::new(UdpSocket::bind(addr).await?);
+        let socket = Arc::new(bind_shared_udp_socket(addr)?);
         let local_addr = socket.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -49,7 +82,39 @@ impl SharedUdpMux {
             local_addr,
             by_ufrag: RwLock::new(HashMap::new()),
             by_addr: RwLock::new(HashMap::new()),
+            writable_notify: Arc::new(Notify::new()),
+            need_writable: Arc::new(Notify::new()),
             shutdown_tx,
+        });
+
+        let writable_inner = Arc::clone(&inner);
+        let mut writable_shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = writable_shutdown_rx.changed() => {
+                        if *writable_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = writable_inner.need_writable.notified() => {
+                        tokio::select! {
+                            biased;
+                            _ = writable_shutdown_rx.changed() => {
+                                if *writable_shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            res = writable_inner.socket.writable() => {
+                                if res.is_ok() {
+                                    writable_inner.writable_notify.notify_waiters();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         });
 
         let loop_inner = Arc::clone(&inner);
@@ -254,6 +319,8 @@ impl Runtime for MuxedUdpRuntime {
             tx: self.tx.clone(),
             rx: Mutex::new(rx),
             ufrag: Arc::clone(&self.ufrag),
+            registered_addr: OnceLock::new(),
+            writable_wait: Mutex::new(None),
         }) as Arc<dyn AsyncUdpSocket>)
     }
 
@@ -305,6 +372,28 @@ struct MuxedPeerSocket {
     tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
     rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     ufrag: Arc<RwLock<Option<String>>>,
+    /// First destination address registered in `mux.by_addr`; avoids locking `ufrag` and
+    /// `mux.by_addr` on every outbound packet in the steady state while still allowing
+    /// NAT rebinding when a peer's remote address changes.
+    registered_addr: OnceLock<SocketAddr>,
+    /// Per-peer waiter on `mux.writable_notify`, preventing concurrent peer tasks from
+    /// overwriting each other's single Tokio `UdpSocket` write waker.
+    writable_wait: Mutex<Option<Pin<Box<OwnedNotified>>>>,
+}
+
+impl MuxedPeerSocket {
+    #[inline]
+    fn ensure_addr_registered(&self, destination: SocketAddr) {
+        if self.registered_addr.get() == Some(&destination) {
+            return;
+        }
+        if let Ok(guard) = self.ufrag.read()
+            && let Some(ufrag) = guard.as_deref()
+        {
+            self.mux.register_addr(destination, ufrag, &self.tx);
+            let _ = self.registered_addr.set(destination);
+        }
+    }
 }
 
 impl std::fmt::Debug for MuxedPeerSocket {
@@ -321,14 +410,56 @@ impl AsyncUdpSocket for MuxedPeerSocket {
     }
 
     fn poll_send(&self, cx: &mut Context<'_>, transmit: &Transmit<'_>) -> Poll<io::Result<usize>> {
-        if let Ok(guard) = self.ufrag.read()
-            && let Some(ufrag) = guard.as_deref()
-        {
-            self.mux.register_addr(transmit.destination, ufrag, &self.tx);
+        self.ensure_addr_registered(transmit.destination);
+
+        loop {
+            match self
+                .mux
+                .socket
+                .try_send_to(transmit.contents, transmit.destination)
+            {
+                Ok(n) => {
+                    if let Ok(mut slot) = self.writable_wait.try_lock() {
+                        *slot = None;
+                    }
+                    return Poll::Ready(Ok(n));
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let mut wait_slot = self
+                        .writable_wait
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let waiter = wait_slot.get_or_insert_with(|| {
+                        Box::pin(Arc::clone(&self.mux.writable_notify).notified_owned())
+                    });
+                    if waiter.as_mut().poll(cx).is_ready() {
+                        // A writability broadcast already fired since we registered; clear and retry.
+                        *wait_slot = None;
+                        drop(wait_slot);
+                        continue;
+                    }
+                    self.mux.need_writable.notify_one();
+                    // Re-check after registering on `writable_notify` so a broadcast that raced
+                    // between the first `try_send_to` and `waiter.poll(cx)` can never be missed.
+                    match self
+                        .mux
+                        .socket
+                        .try_send_to(transmit.contents, transmit.destination)
+                    {
+                        Ok(n) => {
+                            *wait_slot = None;
+                            return Poll::Ready(Ok(n));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                        Err(e) => {
+                            *wait_slot = None;
+                            return Poll::Ready(Err(e));
+                        }
+                    }
+                }
+                Err(err) => return Poll::Ready(Err(err)),
+            }
         }
-        self.mux
-            .socket
-            .poll_send_to(cx, transmit.contents, transmit.destination)
     }
 
     fn poll_recv(
@@ -402,4 +533,164 @@ pub(crate) fn extract_sdp_ice_ufrag(sdp: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn make_transmit(destination: SocketAddr, contents: &[u8]) -> Transmit<'_> {
+        Transmit {
+            destination,
+            ecn: None,
+            contents,
+            segment_size: None,
+            src_ip: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_udp_mux_concurrent_poll_send_wakes_every_waiting_peer() {
+        const PEERS: usize = 16;
+
+        let mux = SharedUdpMux::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind shared UDP mux");
+        let sink = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind sink socket");
+        let sink_addr = sink.local_addr().unwrap();
+
+        let mut peer_sockets = Vec::with_capacity(PEERS);
+        let mut peer_handles = Vec::with_capacity(PEERS);
+        let mut wakers = Vec::with_capacity(PEERS);
+
+        for i in 0..PEERS {
+            let (rt, handle) = mux.new_peer_runtime(64);
+            handle.register_ufrag(format!("ufrag-{i}"));
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let sock = rt.wrap_udp_socket(probe).expect("wrap muxed peer socket");
+            peer_sockets.push(sock);
+            peer_handles.push(handle);
+            wakers.push(Arc::new(CountingWaker(AtomicUsize::new(0))));
+        }
+
+        // Synchronously poll all 16 peers before the background watcher primes Tokio's
+        // `WRITABLE` readiness bit on the brand-new socket so every peer hits `WouldBlock`
+        // and registers its own distinct waker on `writable_notify`.
+        let payload = b"AEP1-waker-fanout-test";
+        let transmit = make_transmit(sink_addr, payload);
+        let mut pending_indices = Vec::new();
+        for (idx, (sock, cw)) in peer_sockets.iter().zip(wakers.iter()).enumerate() {
+            let waker = Waker::from(Arc::clone(cw));
+            let mut cx = Context::from_waker(&waker);
+            match sock.poll_send(&mut cx, &transmit) {
+                Poll::Pending => pending_indices.push(idx),
+                Poll::Ready(Ok(n)) => assert_eq!(n, payload.len()),
+                Poll::Ready(Err(err)) => panic!("unexpected poll_send error: {err}"),
+            }
+        }
+        assert_eq!(
+            pending_indices.len(),
+            PEERS,
+            "expected all {PEERS} peers to hit initial WouldBlock before writable priming"
+        );
+
+        // Yield to the runtime so the single background writable watcher awaits
+        // `socket.writable()` and calls `writable_notify.notify_waiters()`.
+        // With the old `socket.poll_send_to(cx, ...)` code, N-1 wakers were overwritten.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while wakers
+                .iter()
+                .any(|cw| cw.0.load(Ordering::SeqCst) == 0)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every waiting peer waker must be woken without overwrite");
+
+        for (idx, cw) in wakers.iter().enumerate() {
+            assert!(
+                cw.0.load(Ordering::SeqCst) >= 1,
+                "peer {idx} lost its write waker"
+            );
+        }
+
+        // Every peer now completes `poll_send` immediately and registers its remote address.
+        for (sock, cw) in peer_sockets.iter().zip(wakers.iter()) {
+            let waker = Waker::from(Arc::clone(cw));
+            let mut cx = Context::from_waker(&waker);
+            match sock.poll_send(&mut cx, &transmit) {
+                Poll::Ready(Ok(n)) => assert_eq!(n, payload.len()),
+                other => panic!("expected Ready(Ok) after writable wake, got {other:?}"),
+            }
+        }
+        assert!(mux.inner.by_addr.read().unwrap().contains_key(&sink_addr));
+
+        drop(peer_handles);
+        mux.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shared_udp_mux_multi_peer_concurrent_send_stress() {
+        const PEERS: usize = 32;
+        const PACKETS_PER_PEER: usize = 32;
+
+        let mux = SharedUdpMux::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind shared UDP mux");
+        let sink = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind sink socket");
+        let sink_addr = sink.local_addr().unwrap();
+
+        let mut tasks = Vec::with_capacity(PEERS);
+        let mut handles = Vec::with_capacity(PEERS);
+        for i in 0..PEERS {
+            let (rt, handle) = mux.new_peer_runtime(64);
+            handle.register_ufrag(format!("stress-ufrag-{i}"));
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let sock = rt.wrap_udp_socket(probe).expect("wrap peer socket");
+            handles.push(handle);
+            tasks.push(tokio::spawn(async move {
+                let payload = [i as u8; 1024];
+                for _ in 0..PACKETS_PER_PEER {
+                    let n = std::future::poll_fn(|cx| {
+                        let transmit = make_transmit(sink_addr, &payload);
+                        sock.poll_send(cx, &transmit)
+                    })
+                    .await
+                    .expect("concurrent poll_send must succeed");
+                    assert_eq!(n, payload.len());
+                }
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for task in tasks {
+                task.await.expect("peer task panicked");
+            }
+        })
+        .await
+        .expect("concurrent multi-peer poll_send tasks must never deadlock");
+
+        drop(handles);
+        mux.shutdown();
+    }
 }

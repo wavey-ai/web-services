@@ -27,10 +27,10 @@ use std::{
     convert::Infallible,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex, Once},
+    sync::{Arc, Mutex as StdMutex},
     task::{Context, Poll},
 };
-use tls_helpers::{certs_from_base64, privkey_from_base64, tls_acceptor_from_base64};
+use tls_helpers::{certs_from_base64, privkey_from_base64};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
@@ -47,12 +47,13 @@ use tracing::{debug, error, info, info_span, trace, Instrument, Span};
 const H2_MAX_CONCURRENT_STREAMS: u32 = 256;
 const H2_INITIAL_STREAM_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
 const H2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+const H2_MAX_SEND_BUF_SIZE_BYTES: usize = 4 * 1024 * 1024;
 const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_SOCKET_BUFFER_CANDIDATES: [u32; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
 const MIN_TCP_LISTEN_BACKLOG: usize = 1024;
 const MAX_TCP_LISTEN_BACKLOG: usize = 65_535;
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
-static INSTALL_CRYPTO_PROVIDER: Once = Once::new();
 
 /// Identity of a mutually authenticated client certificate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,7 @@ pub struct Http2Server {
     config: ServerConfig,
     router: Arc<dyn Router>,
     request_limit: Arc<RequestLimiter>,
+    h3_alt_svc_port: Option<u16>,
 }
 
 /// Not `Sync`: a streaming body owns its handler future.
@@ -97,11 +99,20 @@ fn buffered_body(bytes: Bytes) -> H2ResponseBody {
 impl Http2Server {
     pub fn new(config: ServerConfig, router: Arc<dyn Router>) -> Self {
         let request_limit = Arc::new(RequestLimiter::new(config.max_in_flight_requests));
+        let h3_alt_svc_port = (config.enable_h3 && !plain_http(&config) && config.port != 0)
+            .then_some(config.port);
         Self {
             config,
             router,
             request_limit,
+            h3_alt_svc_port,
         }
+    }
+
+    /// Advertise an HTTP/3 `Alt-Svc` endpoint on responses served by this listener.
+    pub fn with_h3_alt_svc_port(mut self, port: Option<u16>) -> Self {
+        self.h3_alt_svc_port = port.filter(|&p| p != 0);
+        self
     }
 
     pub(crate) fn new_with_request_limit(
@@ -109,10 +120,13 @@ impl Http2Server {
         router: Arc<dyn Router>,
         request_limit: Arc<RequestLimiter>,
     ) -> Self {
+        let h3_alt_svc_port = (config.enable_h3 && !plain_http(&config) && config.port != 0)
+            .then_some(config.port);
         Self {
             config,
             router,
             request_limit,
+            h3_alt_svc_port,
         }
     }
 
@@ -171,11 +185,17 @@ impl Http2Server {
         );
         let connection_limit = Arc::new(Semaphore::new(max_connections));
         let mut connection_tasks = JoinSet::new();
+        let h3_alt_svc = (!plain)
+            .then_some(self.h3_alt_svc_port)
+            .flatten()
+            .filter(|&port| port != 0)
+            .and_then(|port| HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400")).ok());
         let shared = Arc::new(Listener {
             tls_acceptor,
             handshake_timeout: Duration::from_millis(self.config.handshake_timeout_ms.max(1)),
             require_client_certificate: self.config.client_ca_pem_base64.is_some(),
             enable_websocket: self.config.enable_websocket,
+            h3_alt_svc,
             http1_header_read_timeout: (self.config.http1_header_read_timeout_ms > 0)
                 .then(|| Duration::from_millis(self.config.http1_header_read_timeout_ms)),
             max_unread_body_bytes: self.config.max_unread_body_bytes,
@@ -303,6 +323,8 @@ struct Listener {
     handshake_timeout: Duration,
     require_client_certificate: bool,
     enable_websocket: bool,
+    /// Preformatted `Alt-Svc` header value advertised when HTTP/3 is enabled.
+    h3_alt_svc: Option<HeaderValue>,
     http1_header_read_timeout: Option<Duration>,
     max_unread_body_bytes: u64,
     router: Arc<dyn Router>,
@@ -394,6 +416,7 @@ impl Listener {
                 .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
                 .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW_BYTES)
                 .initial_connection_window_size(H2_INITIAL_CONNECTION_WINDOW_BYTES)
+                .max_send_buf_size(H2_MAX_SEND_BUF_SIZE_BYTES)
                 .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
                 .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT);
             let connection = builder.serve_connection(TokioIo::new(io), service);
@@ -461,7 +484,7 @@ impl Listener {
             let Some(request_permit) = self.admission.admit(req.uri().path()).await else {
                 return with_request_id(self.server_response(StatusCode::SERVICE_UNAVAILABLE), &id);
             };
-            let response = match handle_h2_request(
+            let mut response = match handle_h2_request(
                 req,
                 Arc::clone(&self.router),
                 self.enable_websocket,
@@ -478,6 +501,7 @@ impl Listener {
                     self.server_response(StatusCode::INTERNAL_SERVER_ERROR)
                 }
             };
+            add_alt_svc_header(&mut response, self.h3_alt_svc.as_ref());
             debug!(
                 status = response.status().as_u16(),
                 elapsed_ms = started.elapsed().as_millis() as u64,
@@ -534,39 +558,50 @@ fn with_request_id(mut response: Response<H2ResponseBody>, id: &str) -> Response
 }
 
 fn build_tls_acceptor(config: &ServerConfig) -> ServerResult<TlsAcceptor> {
-    INSTALL_CRYPTO_PROVIDER.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-    let Some(client_ca) = config.client_ca_pem_base64.as_deref() else {
-        return tls_acceptor_from_base64(
-            &config.cert_pem_base64,
-            &config.privkey_pem_base64,
-            true,
-            true,
-        )
-        .map_err(|error| ServerError::Tls(error.to_string()));
-    };
-
+    crate::tls::install_preferred_crypto_provider();
     let certificates = certs_from_base64(&config.cert_pem_base64)
         .map_err(|error| ServerError::Tls(error.to_string()))?;
     let private_key = privkey_from_base64(&config.privkey_pem_base64)
         .map_err(|error| ServerError::Tls(error.to_string()))?;
-    let mut client_roots = RootCertStore::empty();
-    for certificate in
-        certs_from_base64(client_ca).map_err(|error| ServerError::Tls(error.to_string()))?
-    {
-        client_roots
-            .add(certificate)
-            .map_err(|error| ServerError::Tls(error.to_string()))?;
-    }
-    let verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
-        .build()
+    let provider = Arc::new(crate::tls::preferred_crypto_provider());
+    let builder = RustlsServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
         .map_err(|error| ServerError::Tls(error.to_string()))?;
-    let mut tls_config = RustlsServerConfig::builder()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(certificates, private_key)
-        .map_err(|error| ServerError::Tls(error.to_string()))?;
-    tls_config.alpn_protocols = vec![b"h2".to_vec()];
+
+    let mut tls_config = match config.client_ca_pem_base64.as_deref() {
+        None => {
+            let mut tls_config = builder
+                .with_no_client_auth()
+                .with_single_cert(certificates, private_key)
+                .map_err(|error| ServerError::Tls(error.to_string()))?;
+            tls_config.alpn_protocols = vec![
+                b"h2".to_vec(),
+                b"http/1.1".to_vec(),
+                b"http/1.0".to_vec(),
+            ];
+            tls_config
+        }
+        Some(client_ca) => {
+            let mut client_roots = RootCertStore::empty();
+            for certificate in
+                certs_from_base64(client_ca).map_err(|error| ServerError::Tls(error.to_string()))?
+            {
+                client_roots
+                    .add(certificate)
+                    .map_err(|error| ServerError::Tls(error.to_string()))?;
+            }
+            let verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
+                .build()
+                .map_err(|error| ServerError::Tls(error.to_string()))?;
+            let mut tls_config = builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certificates, private_key)
+                .map_err(|error| ServerError::Tls(error.to_string()))?;
+            tls_config.alpn_protocols = vec![b"h2".to_vec()];
+            tls_config
+        }
+    };
+    tls_config.ignore_client_order = true;
     Ok(TlsAcceptor::from(Arc::new(tls_config)))
 }
 
@@ -587,6 +622,20 @@ fn bind_tcp_listener(addr: SocketAddr, max_connections: usize) -> ServerResult<T
     }
     .map_err(ServerError::Io)?;
     let _ = socket.set_reuseaddr(true);
+    #[cfg(target_os = "linux")]
+    if addr.port() != 0 {
+        let _ = socket.set_reuseport(true);
+    }
+    for size in TCP_SOCKET_BUFFER_CANDIDATES {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in TCP_SOCKET_BUFFER_CANDIDATES {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
     socket.bind(addr).map_err(ServerError::Io)?;
     let backlog = u32::try_from(
         max_connections.clamp(MIN_TCP_LISTEN_BACKLOG, MAX_TCP_LISTEN_BACKLOG),
@@ -940,6 +989,17 @@ fn build_buffered_response(
     Ok(response)
 }
 
+fn add_alt_svc_header<B>(res: &mut Response<B>, alt_svc: Option<&HeaderValue>) {
+    if res.status().is_informational() {
+        return;
+    }
+    if let Some(value) = alt_svc {
+        res.headers_mut()
+            .entry(http::header::ALT_SVC)
+            .or_insert_with(|| value.clone());
+    }
+}
+
 fn add_cors_headers<B>(res: &mut Response<B>) {
     res.headers_mut().insert(
         HeaderName::from_static("access-control-allow-origin"),
@@ -955,11 +1015,7 @@ fn add_cors_headers<B>(res: &mut Response<B>) {
     );
     res.headers_mut()
         .entry(HeaderName::from_static("access-control-expose-headers"))
-        .or_insert_with(|| {
-            HeaderValue::from_static(
-                "x-sequence, stream-id, etag, content-length, accept-ranges, content-range",
-            )
-        });
+        .or_insert_with(|| HeaderValue::from_static(crate::h3::DEFAULT_CORS_EXPOSE_HEADERS));
 }
 
 fn is_websocket_upgrade(req: &http::Request<Incoming>) -> bool {
@@ -1055,5 +1111,185 @@ mod tests {
             response.headers()["access-control-expose-headers"],
             "Link, Retry-After, X-Needletail-Alternate-Edges"
         );
+    }
+
+    #[test]
+    fn default_cors_headers_expose_needletail_telemetry_headers() {
+        let mut response = Response::new(());
+        add_cors_headers(&mut response);
+        let exposed = response.headers()["access-control-expose-headers"]
+            .to_str()
+            .expect("valid header string");
+        for expected in [
+            "x-sequence",
+            "x-sequence-start",
+            "x-sequence-end",
+            "x-part-count",
+            "x-part-duration-ms",
+            "x-response-duration-ms",
+            "x-needletail-published-unix-us",
+            "x-needletail-cache-available-unix-us",
+            "x-needletail-edge-committed-unix-us",
+            "x-needletail-reply-unix-us",
+            "x-needletail-alternate-edges",
+            "stream-id",
+            "etag",
+            "content-length",
+            "accept-ranges",
+            "content-range",
+            "link",
+            "retry-after",
+        ] {
+            assert!(
+                exposed
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case(expected)),
+                "missing `{expected}` in `{exposed}`"
+            );
+        }
+    }
+
+    #[test]
+    fn alt_svc_header_emitted_when_configured_and_preserves_custom_header() {
+        let advertised = HeaderValue::from_static("h3=\":19444\"; ma=86400");
+
+        let mut ok_response = Response::new(());
+        add_alt_svc_header(&mut ok_response, Some(&advertised));
+        assert_eq!(
+            ok_response.headers()[http::header::ALT_SVC],
+            "h3=\":19444\"; ma=86400"
+        );
+
+        let mut disabled_response = Response::new(());
+        add_alt_svc_header(&mut disabled_response, None);
+        assert!(!disabled_response.headers().contains_key(http::header::ALT_SVC));
+
+        let mut switching = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .body(())
+            .unwrap();
+        add_alt_svc_header(&mut switching, Some(&advertised));
+        assert!(!switching.headers().contains_key(http::header::ALT_SVC));
+
+        let mut custom = Response::builder()
+            .header(http::header::ALT_SVC, "h3=\":443\"; ma=3600")
+            .body(())
+            .unwrap();
+        add_alt_svc_header(&mut custom, Some(&advertised));
+        assert_eq!(custom.headers()[http::header::ALT_SVC], "h3=\":443\"; ma=3600");
+    }
+
+    #[tokio::test]
+    async fn h2_emits_alt_svc_and_telemetry_cors_when_h3_enabled() {
+        use crate::{H2H3Server, Server, ServerBuilder};
+        use base64::{engine::general_purpose::STANDARD as base64_engine, Engine as _};
+
+        struct OkRouter;
+        #[async_trait::async_trait]
+        impl Router for OkRouter {
+            async fn route(
+                &self,
+                _request: http::Request<()>,
+            ) -> crate::traits::HandlerResult<HandlerResponse> {
+                Ok(HandlerResponse {
+                    status: StatusCode::OK,
+                    body: Some(Bytes::from_static(b"ok")),
+                    ..Default::default()
+                })
+            }
+
+            fn is_streaming(&self, _path: &str) -> bool {
+                false
+            }
+
+            async fn route_stream(
+                &self,
+                _request: http::Request<()>,
+                _stream_writer: Box<dyn StreamWriter>,
+            ) -> crate::traits::HandlerResult<()> {
+                unreachable!()
+            }
+
+            fn webtransport_handler(&self) -> Option<&dyn crate::traits::WebTransportHandler> {
+                None
+            }
+
+            fn websocket_handler(&self, _path: &str) -> Option<&dyn crate::traits::WebSocketHandler> {
+                None
+            }
+        }
+
+        crate::tls::install_preferred_crypto_provider();
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_b64 = base64_engine.encode(cert.pem());
+        let key_b64 = base64_engine.encode(key_pair.serialize_pem());
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let mut client_tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls));
+
+        for enable_h3 in [true, false] {
+            let port = portpicker::pick_unused_port().expect("unused port");
+            let server = H2H3Server::builder()
+                .with_bind_address(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+                .with_port(port)
+                .with_tls(cert_b64.clone(), key_b64.clone())
+                .enable_h2(true)
+                .enable_h3(enable_h3)
+                .with_router(Box::new(OkRouter))
+                .build()
+                .expect("build server");
+            let handle = server.start().await.expect("start server");
+            handle.ready_rx.await.expect("server ready");
+
+            let tcp = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+                .await
+                .unwrap();
+            let tls = connector
+                .connect(rustls::pki_types::ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut sender, conn) = hyper::client::conn::http2::handshake::<
+                _,
+                _,
+                http_body_util::Empty<Bytes>,
+            >(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+            let conn_task = tokio::spawn(conn);
+            sender.ready().await.unwrap();
+            let resp = sender
+                .send_request(
+                    http::Request::get("https://localhost/part.mp4")
+                        .body(http_body_util::Empty::new())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(resp.status(), StatusCode::OK);
+            let exposed = resp.headers()["access-control-expose-headers"]
+                .to_str()
+                .unwrap();
+            assert!(exposed.contains("x-needletail-published-unix-us"));
+            assert!(exposed.contains("x-needletail-cache-available-unix-us"));
+            if enable_h3 {
+                assert_eq!(
+                    resp.headers().get(http::header::ALT_SVC).and_then(|v| v.to_str().ok()),
+                    Some(format!("h3=\":{port}\"; ma=86400").as_str())
+                );
+            } else {
+                assert!(!resp.headers().contains_key(http::header::ALT_SVC));
+            }
+
+            let _ = handle.shutdown_tx.send(());
+            let _ = timeout(Duration::from_secs(2), handle.finished_rx).await;
+            conn_task.abort();
+        }
     }
 }

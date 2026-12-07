@@ -42,17 +42,14 @@ pub(crate) trait TryWrite {
 
 impl TryWrite for TcpStream {
     /// `TcpStream::try_write` only writes once the runtime has seen the socket writable, which
-    /// a socket that has not written yet may not have, so this writes on a duplicate of the
-    /// descriptor. It shares the socket's non-blocking mode.
-    #[cfg(unix)]
+    /// a socket that has not written yet may not have. Writing through [`socket2::SockRef`]
+    /// borrows the underlying non-blocking descriptor directly without `dup()` + `close()`.
+    #[cfg(any(unix, windows))]
     fn try_write_now(&self, buf: &[u8]) -> io::Result<usize> {
-        use std::io::Write;
-        use std::os::fd::AsFd;
-        let socket = std::net::TcpStream::from(self.as_fd().try_clone_to_owned()?);
-        (&socket).write(buf)
+        socket2::SockRef::from(self).send(buf)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn try_write_now(&self, buf: &[u8]) -> io::Result<usize> {
         self.try_write(buf)
     }
@@ -86,7 +83,10 @@ pub(crate) struct WriteBatch<T: TryWrite> {
     sent: usize,
     /// Off during the TLS handshake, which flushes and then waits for the peer's reply.
     batching: bool,
+    /// Reusable deferred-drain wake handle; allocated at most once per steady-state connection.
     drain: Option<Arc<DrainWake>>,
+    /// True while a deferred wake is actively armed for pending buffered bytes.
+    drain_armed: bool,
 }
 
 impl<T> WriteBatch<T>
@@ -101,6 +101,7 @@ where
             sent: 0,
             batching: false,
             drain: None,
+            drain_armed: false,
         }
     }
 
@@ -113,27 +114,50 @@ where
     }
 
     fn drain_due(&self) -> bool {
-        self.drain
-            .as_ref()
-            .is_some_and(|drain| drain.due.load(Ordering::Acquire))
+        self.drain_armed
+            && self
+                .drain
+                .as_ref()
+                .is_some_and(|drain| drain.due.load(Ordering::Acquire))
     }
 
     /// Arrange for the bytes to be written once the current poll of the task has returned.
     fn schedule_drain(&mut self, cx: &Context<'_>) {
-        if self.drain.is_some() {
+        if self.drain_armed {
             return;
         }
-        let drain = Arc::new(DrainWake {
-            due: AtomicBool::new(false),
-            written: AtomicBool::new(false),
-            task: cx.waker().clone(),
-        });
-        let waker = Waker::from(Arc::clone(&drain));
+        let drain = if let Some(existing) = self.drain.as_mut() {
+            if let Some(inner) = Arc::get_mut(existing) {
+                inner.due.store(false, Ordering::Relaxed);
+                inner.written.store(false, Ordering::Relaxed);
+                if !inner.task.will_wake(cx.waker()) {
+                    inner.task = cx.waker().clone();
+                }
+                Arc::clone(existing)
+            } else {
+                let created = Arc::new(DrainWake {
+                    due: AtomicBool::new(false),
+                    written: AtomicBool::new(false),
+                    task: cx.waker().clone(),
+                });
+                self.drain = Some(Arc::clone(&created));
+                created
+            }
+        } else {
+            let created = Arc::new(DrainWake {
+                due: AtomicBool::new(false),
+                written: AtomicBool::new(false),
+                task: cx.waker().clone(),
+            });
+            self.drain = Some(Arc::clone(&created));
+            created
+        };
+        let waker = Waker::from(drain);
         // The runtime defers the wake-up of a yield until the current poll has returned.
         let _ = std::pin::pin!(tokio::task::yield_now())
             .as_mut()
             .poll(&mut Context::from_waker(&waker));
-        self.drain = Some(drain);
+        self.drain_armed = true;
     }
 
     /// Write the buffered bytes, in one call when the socket takes them all.
@@ -148,7 +172,8 @@ where
         }
         self.buf.clear();
         self.sent = 0;
-        if let Some(drain) = self.drain.take() {
+        self.drain_armed = false;
+        if let Some(drain) = &self.drain {
             drain.written.store(true, Ordering::Release);
         }
         Poll::Ready(Ok(()))
@@ -277,6 +302,7 @@ impl<T: TryWrite> Drop for WriteBatch<T> {
                 Ok(n) => self.sent += n,
             }
         }
+        self.drain_armed = false;
         if let Some(drain) = self.drain.take() {
             drain.written.store(true, Ordering::Release);
         }

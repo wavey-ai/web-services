@@ -248,16 +248,22 @@ impl Http3Server {
         startup_tx: Option<StartupSender>,
     ) -> ServerResult<()> {
         let startup: ServerResult<_> = (|| {
+            crate::tls::install_preferred_crypto_provider();
             let certs = load_certs_from_base64(&self.config.cert_pem_base64)
                 .map_err(|e| ServerError::Tls(e.to_string()))?;
             let key = load_keys_from_base64(&self.config.privkey_pem_base64)
                 .map_err(|e| ServerError::Tls(e.to_string()))?;
 
-            let mut tls_config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .map_err(|e| ServerError::Tls(e.to_string()))?;
+            let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+                crate::tls::preferred_crypto_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ServerError::Tls(e.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| ServerError::Tls(e.to_string()))?;
 
+            tls_config.ignore_client_order = true;
             tls_config.max_early_data_size = u32::MAX;
             tls_config.alpn_protocols = vec![b"h3".to_vec()];
 
@@ -268,8 +274,17 @@ impl Http3Server {
             server_config.transport_config(Arc::new(build_quic_transport_config()));
 
             let addr = SocketAddr::new(self.config.bind_addr, self.config.port);
-            let endpoint = quinn::Endpoint::server(server_config, addr)
-                .map_err(|e| ServerError::Io(std::io::Error::other(e)))?;
+            let socket = bind_h3_udp_socket(addr).map_err(ServerError::Io)?;
+            let runtime = quinn::default_runtime().ok_or_else(|| {
+                ServerError::Io(std::io::Error::other("no async runtime found for QUIC"))
+            })?;
+            let endpoint = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(server_config),
+                socket,
+                runtime,
+            )
+            .map_err(|e| ServerError::Io(std::io::Error::other(e)))?;
             Ok(endpoint)
         })();
         let endpoint = match startup {
@@ -309,17 +324,36 @@ impl Http3Server {
                         let request_limit = Arc::clone(&self.request_limit);
                         connection_tasks.spawn(async move {
                             let _connection_permit = connection_permit;
-                            let conn = match timeout(handshake_timeout, new_conn).await {
-                                Ok(Ok(conn)) => conn,
-                                Ok(Err(error)) => {
-                                    tracing::debug!(%error, "QUIC handshake failed");
-                                    return;
-                                }
-                                Err(_) => {
-                                    tracing::debug!("QUIC handshake timed out");
+                            let connecting = match new_conn.accept() {
+                                Ok(connecting) => connecting,
+                                Err(error) => {
+                                    tracing::debug!(%error, "QUIC incoming connection rejected");
                                     return;
                                 }
                             };
+                            let (conn, zero_rtt_accepted) = match connecting.into_0rtt() {
+                                Ok((conn, zero_rtt)) => (conn, Some(zero_rtt)),
+                                Err(connecting) => match timeout(handshake_timeout, connecting).await {
+                                    Ok(Ok(conn)) => (conn, None),
+                                    Ok(Err(error)) => {
+                                        tracing::debug!(%error, "QUIC handshake failed");
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!("QUIC handshake timed out");
+                                        return;
+                                    }
+                                },
+                            };
+                            if let Some(zero_rtt) = zero_rtt_accepted {
+                                let conn_guard = conn.clone();
+                                tokio::spawn(async move {
+                                    if timeout(handshake_timeout, zero_rtt).await.is_err() {
+                                        tracing::debug!("QUIC 0-RTT handshake timed out");
+                                        conn_guard.close(0u32.into(), b"handshake timeout");
+                                    }
+                                });
+                            }
                             let h3_config = Http3Config::from_server_config(&config);
                             let builder = configure_h3_connection(h3::server::builder(), &h3_config);
                             match builder.build(h3_quinn::Connection::new(conn)).await {
@@ -677,6 +711,35 @@ async fn send_h3_empty_response(
         .map_err(|e| H3Error::Transport(e.to_string()))
 }
 
+pub(crate) const DEFAULT_CORS_EXPOSE_HEADERS: &str = "x-sequence, x-sequence-start, x-sequence-end, x-part-count, x-part-duration-ms, x-response-duration-ms, x-needletail-published-unix-us, x-needletail-cache-available-unix-us, x-needletail-edge-committed-unix-us, x-needletail-reply-unix-us, x-needletail-alternate-edges, stream-id, etag, content-length, accept-ranges, content-range, link, retry-after";
+
+const H3_UDP_SOCKET_BUFFER_CANDIDATES: [usize; 4] = [
+    8 * 1024 * 1024,
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+];
+
+fn bind_h3_udp_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    for size in H3_UDP_SOCKET_BUFFER_CANDIDATES {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in H3_UDP_SOCKET_BUFFER_CANDIDATES {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
 pub(crate) fn add_cors_response_headers<B>(res: &mut Response<B>) {
     res.headers_mut().insert(
         HeaderName::from_static("access-control-allow-origin"),
@@ -688,11 +751,7 @@ pub(crate) fn add_cors_response_headers<B>(res: &mut Response<B>) {
         .remove(HeaderName::from_static("access-control-allow-headers"));
     res.headers_mut()
         .entry(HeaderName::from_static("access-control-expose-headers"))
-        .or_insert_with(|| {
-            HeaderValue::from_static(
-                "x-sequence, stream-id, etag, content-length, accept-ranges, content-range",
-            )
-        });
+        .or_insert_with(|| HeaderValue::from_static(DEFAULT_CORS_EXPOSE_HEADERS));
 }
 
 pub(crate) fn add_cors_preflight_headers<B>(res: &mut Response<B>) {
@@ -708,13 +767,25 @@ pub(crate) fn add_cors_preflight_headers<B>(res: &mut Response<B>) {
 }
 
 fn build_quic_transport_config() -> quinn::TransportConfig {
-    // Increase flow-control headroom for large uploads and responses.
-    const STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+    // Increase flow-control headroom and enable BBR for high-BDP 4K egress, uploads,
+    // and WebTransport datagrams.
+    const STREAM_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+    const SEND_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+    const DATAGRAM_SEND_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+    const DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
     const MAX_CONCURRENT_STREAMS: u32 = 256;
+    const INITIAL_MTU_BYTES: u16 = 1350;
+    const INITIAL_RTT: Duration = Duration::from_millis(80);
 
     let mut transport = quinn::TransportConfig::default();
     transport
-        .stream_receive_window(STREAM_WINDOW_BYTES.into())
+        .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
+        .stream_receive_window(STREAM_RECEIVE_WINDOW_BYTES.into())
+        .send_window(SEND_WINDOW_BYTES)
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
+        .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER_BYTES))
+        .initial_mtu(INITIAL_MTU_BYTES)
+        .initial_rtt(INITIAL_RTT)
         .max_concurrent_bidi_streams(MAX_CONCURRENT_STREAMS.into())
         .max_concurrent_uni_streams(MAX_CONCURRENT_STREAMS.into());
     transport
@@ -778,5 +849,49 @@ mod tests {
             Http3Config::default().max_webtransport_sessions,
             H3_MAX_WEBTRANSPORT_SESSIONS_PER_CONNECTION
         );
+    }
+
+    #[test]
+    fn ordinary_cors_response_exposes_needletail_telemetry_headers() {
+        let mut response = Response::new(());
+        add_cors_response_headers(&mut response);
+        let exposed = response.headers()["access-control-expose-headers"]
+            .to_str()
+            .expect("valid header string");
+        for expected in [
+            "x-sequence",
+            "x-sequence-start",
+            "x-sequence-end",
+            "x-part-count",
+            "x-part-duration-ms",
+            "x-response-duration-ms",
+            "x-needletail-published-unix-us",
+            "x-needletail-cache-available-unix-us",
+            "x-needletail-edge-committed-unix-us",
+            "x-needletail-reply-unix-us",
+            "x-needletail-alternate-edges",
+            "stream-id",
+            "etag",
+            "content-length",
+            "accept-ranges",
+            "content-range",
+            "link",
+            "retry-after",
+        ] {
+            assert!(
+                exposed
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case(expected)),
+                "missing `{expected}` in `{exposed}`"
+            );
+        }
+    }
+
+    #[test]
+    fn quic_transport_config_and_udp_socket_binding_succeed() {
+        let _transport = build_quic_transport_config();
+        let socket = bind_h3_udp_socket(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("bind tuned H3 UDP socket");
+        assert_ne!(socket.local_addr().unwrap().port(), 0);
     }
 }

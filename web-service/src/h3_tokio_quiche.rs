@@ -709,6 +709,13 @@ mod tests {
         assert!(headers.iter().any(|header| {
             header.name() == b"access-control-allow-origin" && header.value() == b"*"
         }));
+        let exposed = headers
+            .iter()
+            .find(|header| header.name() == b"access-control-expose-headers")
+            .and_then(|header| std::str::from_utf8(header.value()).ok())
+            .expect("access-control-expose-headers present");
+        assert!(exposed.contains("x-needletail-published-unix-us"));
+        assert!(exposed.contains("x-needletail-cache-available-unix-us"));
         assert!(!headers
             .iter()
             .any(|header| header.name() == b"access-control-allow-methods"));

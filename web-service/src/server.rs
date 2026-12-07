@@ -61,11 +61,14 @@ impl Server for H2H3Server {
 
         // Start HTTP/2 server if enabled
         if self.config.enable_h2 {
+            let h3_alt_svc_port = (self.config.enable_h3 && self.config.port != 0)
+                .then_some(self.config.port);
             let h2_server = Http2Server::new_with_request_limit(
                 self.config.clone(),
                 Arc::clone(&self.router),
                 Arc::clone(&request_limit),
-            );
+            )
+            .with_h3_alt_svc_port(h3_alt_svc_port);
             let shutdown_rx = shutdown_rx.clone();
             let (startup_tx, startup_rx) = oneshot::channel();
 
