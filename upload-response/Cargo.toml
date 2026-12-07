@@ -22,7 +22,7 @@ udp-fec = ["dep:raptorq-datagram-fec", "raptorq-datagram-fec/udp"]
 [dependencies]
 anyhow = "1.0"
 web-service = { package = "av-web-service", path = "../web-service" }
-playlists = { git = "https://github.com/wavey-ai/playlists.git" }
+playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "e107101ec81ac580682331403fce30c7aba7ac63" }
 http-pack = { git = "https://github.com/wavey-ai/http-pack.git", rev = "a4094dc3db7a105d2f71686983ff61b68b91205e", default-features = false }
 tokio = { version = "1.52.3", features = ["full"] }
 bytes = "1.11.1"

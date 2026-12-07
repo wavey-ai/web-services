@@ -413,7 +413,7 @@ dependencies = [
  "h3-quinn",
  "h3-webtransport",
  "http",
- "playlists",
+ "playlists 0.1.6 (git+https://github.com/wavey-ai/playlists.git)",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -436,7 +436,7 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
- "playlists",
+ "playlists 0.1.6 (git+https://github.com/wavey-ai/playlists.git)",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -469,7 +469,7 @@ dependencies = [
  "matchbox_signaling",
  "matchbox_socket",
  "mio",
- "playlists",
+ "playlists 0.1.6 (git+https://github.com/wavey-ai/playlists.git?rev=e107101ec81ac580682331403fce30c7aba7ac63)",
  "portpicker",
  "quinn",
  "raptorq-datagram-fec",
@@ -523,7 +523,7 @@ dependencies = [
  "hyper-util",
  "mime_guess",
  "percent-encoding",
- "playlists",
+ "playlists 0.1.6 (git+https://github.com/wavey-ai/playlists.git?rev=e107101ec81ac580682331403fce30c7aba7ac63)",
  "portpicker",
  "quinn",
  "rcgen 0.13.2",
@@ -3137,7 +3137,7 @@ dependencies = [
  "bytes",
  "clap",
  "http",
- "playlists",
+ "playlists 0.1.6 (git+https://github.com/wavey-ai/playlists.git)",
  "rist-core 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "rist-mio 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
@@ -3369,6 +3369,23 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "playlists"
+version = "0.1.6"
+source = "git+https://github.com/wavey-ai/playlists.git?rev=e107101ec81ac580682331403fce30c7aba7ac63#e107101ec81ac580682331403fce30c7aba7ac63"
+dependencies = [
+ "access-unit",
+ "arc-swap",
+ "bytes",
+ "chrono",
+ "flate2",
+ "thiserror 1.0.69",
+ "tls-helpers 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio",
+ "tracing",
+ "xxhash-rust",
+]
 
 [[package]]
 name = "playlists"

@@ -52,7 +52,7 @@ h3 = "0.0.8"
 h3-quinn = { version = "0.0.10", features = ["datagram"] }
 h3-webtransport = "0.1.2"
 h3-datagram = "0.0.2"
-playlists = { git = "https://github.com/wavey-ai/playlists.git" }
+playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "e107101ec81ac580682331403fce30c7aba7ac63" }
 tls-helpers = { git = "https://github.com/wavey-ai/tls-helpers.git", rev = "3106e9f5f71b62410b826144011057b67446a7a2" }
 xmpegts = "0.2.4"
 async-trait = "0.1.88"
