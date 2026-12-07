@@ -1,6 +1,6 @@
 [package]
 name = "av-webrtc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license.workspace = true
 repository.workspace = true
@@ -17,5 +17,5 @@ socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
 tokio = { version = "1.52.3", features = ["full"] }
 tracing = "0.1.40"
-web-service = { package = "av-web-service", path = "../web-service" }
+web-service = { package = "av-web-service", version = "0.2.0", path = "../web-service" }
 webrtc = { version = "0.21", default-features = false, features = ["runtime-tokio", "crypto-aws-lc-rs"] }

@@ -1,6 +1,6 @@
 [package]
 name = "av-upload-response"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -21,9 +21,9 @@ udp-fec = ["dep:raptorq-datagram-fec", "raptorq-datagram-fec/udp"]
 
 [dependencies]
 anyhow = "1.0"
-web-service = { package = "av-web-service", path = "../web-service" }
-playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "e107101ec81ac580682331403fce30c7aba7ac63" }
-http-pack = { git = "https://github.com/wavey-ai/http-pack.git", rev = "a4094dc3db7a105d2f71686983ff61b68b91205e", default-features = false }
+web-service = { package = "av-web-service", version = "0.2.0", path = "../web-service" }
+playlists = { version = "0.1.6", git = "https://github.com/wavey-ai/playlists.git", rev = "e107101ec81ac580682331403fce30c7aba7ac63" }
+http-pack = { version = "0.2.0", git = "https://github.com/wavey-ai/http-pack.git", rev = "5769ea70e4f91f7e2699582b879dc0417994828a", default-features = false }
 tokio = { version = "1.52.3", features = ["full"] }
 bytes = "1.11.1"
 base64 = "0.22"
@@ -41,7 +41,7 @@ getrandom = "0.3"
 sha2 = "0.10"
 subtle = "2.6"
 srt = { package = "wavey-srt", version = "0.1.0", features = ["async"], optional = true }
-raptorq-datagram-fec = { git = "https://github.com/wavey-ai/raptor-fec.git", package = "raptorq-datagram-fec", default-features = false, optional = true }
+raptorq-datagram-fec = { version = "0.1.6", git = "https://github.com/wavey-ai/raptor-fec.git", package = "raptorq-datagram-fec", default-features = false, optional = true }
 rist = { package = "wavey-rist", version = "0.1.0", features = ["tokio"], optional = true }
 # rist-rs pin (main): rist-core and rist-mio must name
 # the same rev. Bump both lines together, then `cargo check` to update Cargo.lock.
@@ -50,8 +50,8 @@ rist-mio-pure = { package = "rist-mio", git = "https://github.com/wavey-ai/rist-
 mio = { version = "1", features = ["os-poll"], optional = true }
 
 # WebRTC Edge WHEP (standalone, zero matchbox/smol) + legacy P2P WebRTC ingest
-av-webrtc = { path = "../webrtc", optional = true }
-matchbox_socket = { git = "https://github.com/wavey-ai/matchbox.git", rev = "1bd62685385bf48183c791840e38447023ac5f4d", optional = true }
+av-webrtc = { version = "0.2.0", path = "../webrtc", optional = true }
+matchbox_socket = { version = "0.15.0", git = "https://github.com/wavey-ai/matchbox.git", rev = "1bd62685385bf48183c791840e38447023ac5f4d", optional = true }
 futures-timer = { version = "3", optional = true }
 futures = { version = "0.3", optional = true }
 
@@ -68,7 +68,7 @@ portpicker = "0.1"
 http-body-util = "0.1.3"
 # SRT is already in dependencies, tests can use it
 dotenvy = "0.15"
-tls-helpers = { git = "https://github.com/wavey-ai/tls-helpers.git", rev = "3106e9f5f71b62410b826144011057b67446a7a2" }
+tls-helpers = { version = "0.3.0", git = "https://github.com/wavey-ai/tls-helpers.git", rev = "63dfdb206ffe85a4a2f1c89cdd3e743a3e935e99" }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 h3 = "0.0.8"

@@ -1,7 +1,7 @@
 [package]
 name = "av-web-service"
 authors = ["Jamie Brough <jamie@wavey.ai>"]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -19,7 +19,7 @@ h3-tokio-quiche = ["dep:boring", "dep:tempfile", "dep:tokio-quiche"]
 plain-http = []
 
 [dependencies]
-web-service-core = { package = "av-web-service-core", path = "../web-service-core" }
+web-service-core = { package = "av-web-service-core", version = "0.2.0", path = "../web-service-core" }
 hyper-util = { version = "0.1.20", features = ["full"] }
 env_logger = "0.11.0"
 tokio = { version = "1.52.3", features = ["full"] }
@@ -52,8 +52,8 @@ h3 = "0.0.8"
 h3-quinn = { version = "0.0.10", features = ["datagram"] }
 h3-webtransport = "0.1.2"
 h3-datagram = "0.0.2"
-playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "e107101ec81ac580682331403fce30c7aba7ac63" }
-tls-helpers = { git = "https://github.com/wavey-ai/tls-helpers.git", rev = "3106e9f5f71b62410b826144011057b67446a7a2" }
+playlists = { version = "0.1.6", git = "https://github.com/wavey-ai/playlists.git", rev = "e107101ec81ac580682331403fce30c7aba7ac63" }
+tls-helpers = { version = "0.3.0", git = "https://github.com/wavey-ai/tls-helpers.git", rev = "63dfdb206ffe85a4a2f1c89cdd3e743a3e935e99" }
 xmpegts = "0.2.4"
 async-trait = "0.1.88"
 thiserror = "2.0.12"
@@ -64,7 +64,7 @@ hyper-rustls = { version = "0.27.9", default-features = false, features = ["http
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 url = { version = "2", features = ["serde"] }
-http-pack = { git = "https://github.com/wavey-ai/http-pack.git", rev = "a4094dc3db7a105d2f71686983ff61b68b91205e" }
+http-pack = { version = "0.2.0", git = "https://github.com/wavey-ai/http-pack.git", rev = "5769ea70e4f91f7e2699582b879dc0417994828a" }
 rustls-pemfile = "2"
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 sha2 = "0.11"
