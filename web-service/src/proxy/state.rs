@@ -197,6 +197,7 @@ fn build_h3_endpoint(ca_cert_base64: &str) -> anyhow::Result<quinn::Endpoint> {
 }
 
 fn build_upstream_tls_config(ca_cert_base64: &str) -> anyhow::Result<rustls::ClientConfig> {
+    crate::tls::install_preferred_crypto_provider();
     let certs = load_certs_from_base64(ca_cert_base64)
         .map_err(|err| anyhow::anyhow!("failed to load upstream CA certs: {err}"))?;
     let mut roots = rustls::RootCertStore::empty();
@@ -205,23 +206,22 @@ fn build_upstream_tls_config(ca_cert_base64: &str) -> anyhow::Result<rustls::Cli
     if roots.is_empty() {
         return Err(anyhow::anyhow!("no upstream CA certificates available"));
     }
-    Ok(rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
+        crate::tls::preferred_crypto_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth())
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::balancer::LoadBalancingMode;
     use super::*;
-    use std::sync::Once;
     use url::Url;
 
     fn init_crypto() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+        crate::tls::install_preferred_crypto_provider();
     }
 
     #[tokio::test]

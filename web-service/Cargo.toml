@@ -13,7 +13,7 @@ name = "web_service"
 [features]
 default = ["h3-quinn"]
 h3-quinn = []
-h3-tokio-quiche = ["dep:tempfile", "dep:tokio-quiche"]
+h3-tokio-quiche = ["dep:boring", "dep:tempfile", "dep:tokio-quiche"]
 # Cleartext HTTP/1.1 on the HTTP/1.1+HTTP/2 listener (`H2H3ServerBuilder::with_plain_http`),
 # for a server behind a proxy that terminates TLS. Off unless a build opts in.
 plain-http = []
@@ -37,12 +37,12 @@ base64 = "0.22"
 dotenvy = "0.15"
 quinn = { version = "0.11.11", default-features = false, features = [
   "runtime-tokio",
-  "rustls",
-  "ring",
+  "rustls-aws-lc-rs",
 ] }
 rustls = { version = "0.23.40", default-features = false, features = [
+  "aws_lc_rs",
   "logging",
-  "ring",
+  "prefer-post-quantum",
   "std",
 ] }
 webpki-roots = "1.0.7"
@@ -53,24 +53,25 @@ h3-quinn = { version = "0.0.10", features = ["datagram"] }
 h3-webtransport = "0.1.2"
 h3-datagram = "0.0.2"
 playlists = { git = "https://github.com/wavey-ai/playlists.git" }
-tls-helpers = "0.2.0"
+tls-helpers = { git = "https://github.com/wavey-ai/tls-helpers.git", rev = "3106e9f5f71b62410b826144011057b67446a7a2" }
 xmpegts = "0.2.4"
 async-trait = "0.1.88"
 thiserror = "2.0.12"
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 gen-id = "0.3.0"
-hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "http2", "webpki-tokio", "ring"] }
+hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "http2", "webpki-tokio", "aws-lc-rs"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 url = { version = "2", features = ["serde"] }
-http-pack = { git = "https://github.com/wavey-ai/http-pack.git" }
+http-pack = { git = "https://github.com/wavey-ai/http-pack.git", rev = "a4094dc3db7a105d2f71686983ff61b68b91205e" }
 rustls-pemfile = "2"
-tokio-rustls = "0.26.4"
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 sha2 = "0.11"
 flate2 = "1.1"
 mime_guess = "2.0.5"
 percent-encoding = "2.3"
+boring = { version = "4.22", features = ["pq-experimental"], optional = true }
 tempfile = { version = "3", optional = true }
 tokio-quiche = { version = "0.19.1", default-features = false, optional = true }
 socket2 = { version = "0.6", features = ["all"] }

@@ -220,13 +220,9 @@ mod tests {
     use super::super::balancer::LoadBalancingMode;
     use super::*;
     use http::StatusCode;
-    use std::sync::Once;
 
     fn init_crypto() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+        crate::tls::install_preferred_crypto_provider();
     }
 
     fn has_header(response: &HandlerResponse, name: &str, value: &str) -> bool {

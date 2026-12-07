@@ -393,7 +393,7 @@ mod tests {
     }
 
     fn tls_configs(alpn: &[u8]) -> (rustls::ServerConfig, rustls::ClientConfig) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_preferred_crypto_provider();
         let rcgen::CertifiedKey { cert, key_pair } =
             rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut server = rustls::ServerConfig::builder()

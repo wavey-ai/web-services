@@ -41,7 +41,7 @@ impl Router for EmptyRouter {
 fn test_tls() -> (String, String) {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        web_service::install_preferred_crypto_provider();
     });
     let rcgen::CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()])

@@ -103,6 +103,43 @@ impl SrtAuth for AllowStreamId {
     }
 }
 
+/// Wrapper that enforces encrypted SRT ingest (refusing any connection where
+/// the inner [`SrtAuth`] returns `Some(None)` or a passphrase shorter than
+/// `min_passphrase_bytes` — default 32 bytes for high-entropy AES-256 PSKs).
+pub struct EnforceSrtEncryption<A: SrtAuth> {
+    inner: A,
+    min_passphrase_bytes: usize,
+}
+
+impl<A: SrtAuth> EnforceSrtEncryption<A> {
+    pub const MIN_PQ_SAFE_PASSPHRASE_BYTES: usize = 32;
+
+    pub fn new(inner: A) -> Self {
+        Self {
+            inner,
+            min_passphrase_bytes: Self::MIN_PQ_SAFE_PASSPHRASE_BYTES,
+        }
+    }
+
+    pub fn with_min_passphrase_bytes(inner: A, min_passphrase_bytes: usize) -> Self {
+        Self {
+            inner,
+            min_passphrase_bytes: min_passphrase_bytes.max(10),
+        }
+    }
+}
+
+impl<A: SrtAuth> SrtAuth for EnforceSrtEncryption<A> {
+    fn authenticate(&self, stream_id: Option<&str>) -> Option<Option<String>> {
+        match self.inner.authenticate(stream_id) {
+            Some(Some(passphrase)) if passphrase.len() >= self.min_passphrase_bytes => {
+                Some(Some(passphrase))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// SRT ingest server that feeds into UploadResponseService
 pub struct SrtIngest<A: SrtAuth = AllowAll> {
     service: Arc<UploadResponseService>,

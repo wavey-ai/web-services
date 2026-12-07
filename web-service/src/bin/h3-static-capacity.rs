@@ -781,7 +781,7 @@ fn unused_udp_port() -> Result<u16> {
 fn tls_client_config(tls_ca: &Path) -> Result<rustls::ClientConfig> {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        web_service::install_preferred_crypto_provider();
     });
     let file = std::fs::File::open(tls_ca)
         .with_context(|| format!("failed to open TLS CA PEM: {}", tls_ca.display()))?;

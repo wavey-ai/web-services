@@ -563,7 +563,7 @@ fn build_tls_acceptor(config: &ServerConfig) -> ServerResult<TlsAcceptor> {
         .map_err(|error| ServerError::Tls(error.to_string()))?;
     let private_key = privkey_from_base64(&config.privkey_pem_base64)
         .map_err(|error| ServerError::Tls(error.to_string()))?;
-    let provider = Arc::new(crate::tls::preferred_crypto_provider());
+    let provider = Arc::new(crate::tls::crypto_provider_for_profile(config.tls_profile));
     let builder = RustlsServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| ServerError::Tls(error.to_string()))?;

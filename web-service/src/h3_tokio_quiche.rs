@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use base64::{engine::general_purpose::STANDARD as base64_engine, Engine as _};
+use boring::ssl::{SslContextBuilder, SslFiletype, SslMethod, SslVersion};
 use bytes::Bytes;
 use futures_util::{stream::select_all, SinkExt, StreamExt};
 use http::{
@@ -38,10 +39,33 @@ use tokio_quiche::{
         settings::Http3Settings,
     },
     metrics::DefaultMetrics,
+    quic::ConnectionHook,
     quiche::h3::{Header, NameValue},
     settings::{CertificateKind, Hooks, QuicSettings, TlsCertificatePaths},
     ConnectionParams, ServerH3Driver,
 };
+
+/// BoringSSL curve list prioritizing FIPS 203 hybrid `X25519MLKEM768` ahead of
+/// classical ECDHE groups (`X25519`, `P-256`, `P-384`).
+const BORING_PQC_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384";
+
+struct PqcBoringHook;
+
+impl ConnectionHook for PqcBoringHook {
+    fn create_custom_ssl_context_builder(
+        &self,
+        settings: TlsCertificatePaths<'_>,
+    ) -> Option<SslContextBuilder> {
+        let mut builder = SslContextBuilder::new(SslMethod::tls()).ok()?;
+        builder.set_min_proto_version(Some(SslVersion::TLS1_3)).ok()?;
+        builder.set_curves_list(BORING_PQC_CURVES).ok()?;
+        builder.set_certificate_chain_file(settings.cert).ok()?;
+        builder
+            .set_private_key_file(settings.private_key, SslFiletype::PEM)
+            .ok()?;
+        Some(builder)
+    }
+}
 
 const STREAM_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CONCURRENT_STREAMS: u64 = 256;
@@ -122,7 +146,9 @@ impl TokioQuicheHttp3Server {
                     private_key: &key_path,
                     kind: CertificateKind::X509,
                 },
-                Hooks::default(),
+                Hooks {
+                    connection_hook: Some(Arc::new(PqcBoringHook)),
+                },
             );
             let listeners =
                 tokio_quiche::listen(sockets, params, DefaultMetrics).map_err(ServerError::Io)?;

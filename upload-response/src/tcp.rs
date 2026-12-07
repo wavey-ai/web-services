@@ -114,8 +114,10 @@ impl<A: TcpAuth> TcpIngest<A> {
             rustls_pemfile::private_key(&mut BufReader::new(key_pem))?
                 .ok_or("no private key found")?;
 
-        // Build TLS config
-        let config = if let Some(ca_pem) = client_ca_pem {
+        // Build PQC TLS 1.3 config (X25519MLKEM768 + AES-256-GCM first)
+        web_service::install_preferred_crypto_provider();
+        let provider = Arc::new(web_service::preferred_crypto_provider());
+        let mut config = if let Some(ca_pem) = client_ca_pem {
             // mTLS: require client certs
             let mut root_store = RootCertStore::empty();
             let ca_certs: Vec<CertificateDer<'static>> =
@@ -126,17 +128,22 @@ impl<A: TcpAuth> TcpIngest<A> {
                 root_store.add(cert)?;
             }
 
-            let verifier = WebPkiClientVerifier::builder(Arc::new(root_store)).build()?;
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider.clone())
+                    .build()?;
 
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(certs, key)?
         } else {
             // No client cert required
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
                 .with_no_client_auth()
                 .with_single_cert(certs, key)?
         };
+        config.ignore_client_order = true;
 
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind(addr).await?;

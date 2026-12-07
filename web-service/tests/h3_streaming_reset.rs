@@ -94,7 +94,7 @@ impl Router for StreamingRouter {
 fn install_rustls_provider() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        web_service::install_preferred_crypto_provider();
     });
 }
 

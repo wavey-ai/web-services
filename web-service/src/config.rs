@@ -10,6 +10,21 @@ pub enum H3Backend {
     TokioQuiche,
 }
 
+/// Post-quantum TLS 1.3 cipher-suite ordering profile.
+///
+/// Both profiles negotiate FIPS 203 hybrid `X25519MLKEM768` key exchange first
+/// (followed by `SECP256R1MLKEM768`, classical fallbacks, and pure `MLKEM1024`/`MLKEM768`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TlsProfile {
+    /// Strict PQC / CNSA 2.0-aligned profile: 256-bit AEAD (`AES-256-GCM`,
+    /// `ChaCha20-Poly1305`) ahead of 128-bit `AES-128-GCM`.
+    #[default]
+    PqcStrict,
+    /// Max-fanout low-CPU profile: keeps hybrid `X25519MLKEM768` key exchange
+    /// first while preferring 10-round `AES-128-GCM` ahead of 14-round `AES-256-GCM`.
+    LowCpu,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub cert_pem_base64: String,
@@ -21,6 +36,8 @@ pub struct ServerConfig {
     pub enable_h2: bool,
     pub enable_h3: bool,
     pub h3_backend: H3Backend,
+    /// Post-quantum TLS 1.3 cipher-suite ordering profile.
+    pub tls_profile: TlsProfile,
     pub enable_webtransport: bool,
     pub enable_websocket: bool,
     pub enable_raw_tcp: bool,
@@ -64,6 +81,7 @@ impl Default for ServerConfig {
             enable_h2: true,
             enable_h3: true,
             h3_backend: H3Backend::default(),
+            tls_profile: TlsProfile::default(),
             enable_webtransport: true,
             enable_websocket: true,
             enable_raw_tcp: false,

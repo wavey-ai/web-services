@@ -167,13 +167,9 @@ mod tests {
     use bytes::Bytes;
     use http::StatusCode;
     use serde_json::{json, Value};
-    use std::sync::Once;
 
     fn init_crypto() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+        crate::tls::install_preferred_crypto_provider();
     }
 
     async fn call_api(

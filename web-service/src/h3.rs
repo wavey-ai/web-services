@@ -255,7 +255,7 @@ impl Http3Server {
                 .map_err(|e| ServerError::Tls(e.to_string()))?;
 
             let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                crate::tls::preferred_crypto_provider(),
+                crate::tls::crypto_provider_for_profile(self.config.tls_profile),
             ))
             .with_safe_default_protocol_versions()
             .map_err(|e| ServerError::Tls(e.to_string()))?

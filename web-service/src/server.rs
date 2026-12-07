@@ -1,7 +1,7 @@
 // h2h3-server/src/server.rs
 
 use crate::{
-    config::{H3Backend, ServerConfig},
+    config::{H3Backend, ServerConfig, TlsProfile},
     error::ServerError,
     h2::Http2Server,
     h3::Http3Server,
@@ -330,6 +330,11 @@ impl H2H3ServerBuilder {
 
     pub fn with_h3_backend(mut self, backend: H3Backend) -> Self {
         self.config.h3_backend = backend;
+        self
+    }
+
+    pub fn with_tls_profile(mut self, profile: TlsProfile) -> Self {
+        self.config.tls_profile = profile;
         self
     }
 

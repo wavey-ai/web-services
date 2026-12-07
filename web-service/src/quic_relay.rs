@@ -690,10 +690,14 @@ fn slot_for_stream_id(stream_id: u64, slots: usize) -> usize {
 }
 
 fn create_client_config() -> anyhow::Result<ClientConfig> {
-    let crypto = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
-        .with_no_client_auth();
+    crate::tls::install_preferred_crypto_provider();
+    let crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+        crate::tls::preferred_crypto_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
+    .with_no_client_auth();
 
     Ok(ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto)?,
@@ -704,6 +708,7 @@ fn create_server_config(
     cert_pem_base64: &str,
     key_pem_base64: &str,
 ) -> anyhow::Result<ServerConfig> {
+    crate::tls::install_preferred_crypto_provider();
     let cert_pem = base64_engine.decode(cert_pem_base64)?;
     let key_pem = base64_engine.decode(key_pem_base64)?;
 
@@ -711,9 +716,13 @@ fn create_server_config(
     let key = rustls_pemfile::private_key(&mut key_pem.as_slice())?
         .ok_or_else(|| anyhow::anyhow!("no private key found"))?;
 
-    let mut server_crypto = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    let mut server_crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
+        crate::tls::preferred_crypto_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
+    server_crypto.ignore_client_order = true;
 
     server_crypto.alpn_protocols = vec![b"h3".to_vec()];
 

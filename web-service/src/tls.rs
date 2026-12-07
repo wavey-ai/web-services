@@ -1,30 +1,56 @@
+use crate::config::TlsProfile;
 use anyhow::Context;
 use base64::engine::general_purpose::STANDARD as base64_engine;
 use base64::Engine;
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
-/// Builds a `ring`-backed `rustls` crypto provider that prefers 10-round
-/// `TLS13_AES_128_GCM_SHA256` ahead of 14-round `TLS13_AES_256_GCM_SHA384`
-/// while preserving all remaining TLS 1.3 and TLS 1.2 cipher suites.
-pub(crate) fn preferred_crypto_provider() -> CryptoProvider {
-    let mut provider = rustls::crypto::ring::default_provider();
-    if let Some(pos) = provider
-        .cipher_suites
-        .iter()
-        .position(|suite| *suite == rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256)
-    {
-        let suite = provider.cipher_suites.remove(pos);
-        provider.cipher_suites.insert(0, suite);
+/// Builds an `aws-lc-rs`-backed `rustls` crypto provider with FIPS 203 hybrid
+/// post-quantum key exchange (`X25519MLKEM768` first, then `SECP256R1MLKEM768`,
+/// classical `X25519`/`P-256`/`P-384` fallbacks, and pure `MLKEM1024`/`MLKEM768`)
+/// and cipher suites ordered according to [`TlsProfile`].
+pub fn crypto_provider_for_profile(profile: TlsProfile) -> CryptoProvider {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        aws_lc_rs::kx_group::X25519MLKEM768,
+        aws_lc_rs::kx_group::SECP256R1MLKEM768,
+        aws_lc_rs::kx_group::X25519,
+        aws_lc_rs::kx_group::SECP256R1,
+        aws_lc_rs::kx_group::SECP384R1,
+        aws_lc_rs::kx_group::MLKEM1024,
+        aws_lc_rs::kx_group::MLKEM768,
+    ];
+    let preferred_order = match profile {
+        TlsProfile::PqcStrict => [
+            aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        ],
+        TlsProfile::LowCpu => [
+            aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ],
+    };
+    for (insert_idx, target) in preferred_order.into_iter().enumerate() {
+        if let Some(pos) = provider.cipher_suites.iter().position(|s| *s == target) {
+            let suite = provider.cipher_suites.remove(pos);
+            provider.cipher_suites.insert(insert_idx, suite);
+        }
     }
     provider
 }
 
+/// Builds the default PQC (`TlsProfile::PqcStrict`) `aws-lc-rs` crypto provider.
+pub fn preferred_crypto_provider() -> CryptoProvider {
+    crypto_provider_for_profile(TlsProfile::PqcStrict)
+}
+
 /// Installs [`preferred_crypto_provider`] as the process-wide `rustls` default
 /// if no provider has been installed yet.
-pub(crate) fn install_preferred_crypto_provider() {
+pub fn install_preferred_crypto_provider() {
     static INSTALL_CRYPTO_PROVIDER: Once = Once::new();
     INSTALL_CRYPTO_PROVIDER.call_once(|| {
         let _ = preferred_crypto_provider().install_default();
@@ -69,19 +95,40 @@ pub fn load_tls_base64_from_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::NamedGroup;
 
     #[test]
-    fn preferred_crypto_provider_orders_aes_128_gcm_first() {
+    fn preferred_crypto_provider_orders_pqc_and_256_bit_aead_first() {
         let provider = preferred_crypto_provider();
+        assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        assert_eq!(provider.kx_groups[1].name(), NamedGroup::secp256r1MLKEM768);
+        assert!(provider
+            .kx_groups
+            .iter()
+            .any(|g| g.name() == NamedGroup::MLKEM1024));
         assert_eq!(
             provider.cipher_suites.first(),
-            Some(&rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256)
+            Some(&aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384)
+        );
+        assert_eq!(
+            provider.cipher_suites.get(1),
+            Some(&aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256)
         );
         assert!(provider
             .cipher_suites
-            .contains(&rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384));
+            .contains(&aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256));
+    }
+
+    #[test]
+    fn low_cpu_profile_keeps_pqc_kx_with_aes_128_gcm_first() {
+        let provider = crypto_provider_for_profile(TlsProfile::LowCpu);
+        assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        assert_eq!(
+            provider.cipher_suites.first(),
+            Some(&aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256)
+        );
         assert!(provider
             .cipher_suites
-            .contains(&rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256));
+            .contains(&aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384));
     }
 }

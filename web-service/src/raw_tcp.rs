@@ -8,7 +8,8 @@ use crate::{
 use bytes::Bytes;
 use std::io::{self, IoSlice};
 use std::{net::SocketAddr, sync::Arc};
-use tls_helpers::tls_acceptor_from_base64;
+use tls_helpers::{certs_from_base64, privkey_from_base64};
+use tokio_rustls::TlsAcceptor;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
@@ -143,15 +144,22 @@ impl RawTcpServer {
         let startup: ServerResult<_> = async {
             let listener = TcpListener::bind(addr).await.map_err(ServerError::Io)?;
             let tls_acceptor = if self.config.raw_tcp_tls {
-                Some(
-                    tls_acceptor_from_base64(
-                        &self.config.cert_pem_base64,
-                        &self.config.privkey_pem_base64,
-                        true,
-                        false,
-                    )
-                    .map_err(|e| ServerError::Tls(e.to_string()))?,
-                )
+                crate::tls::install_preferred_crypto_provider();
+                let certs = certs_from_base64(&self.config.cert_pem_base64)
+                    .map_err(|e| ServerError::Tls(e.to_string()))?;
+                let key = privkey_from_base64(&self.config.privkey_pem_base64)
+                    .map_err(|e| ServerError::Tls(e.to_string()))?;
+                let provider =
+                    Arc::new(crate::tls::crypto_provider_for_profile(self.config.tls_profile));
+                let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| ServerError::Tls(e.to_string()))?
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .map_err(|e| ServerError::Tls(e.to_string()))?;
+                server_config.ignore_client_order = true;
+                server_config.alpn_protocols = vec![b"http/1.1".to_vec(), b"http/1.0".to_vec()];
+                Some(TlsAcceptor::from(Arc::new(server_config)))
             } else {
                 None
             };

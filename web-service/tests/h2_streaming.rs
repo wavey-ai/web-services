@@ -343,7 +343,7 @@ impl Router for TestRouter {
 fn ensure_rustls_provider() {
     static INSTALL: OnceLock<()> = OnceLock::new();
     INSTALL.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        web_service::install_preferred_crypto_provider();
     });
 }
 
