@@ -42,11 +42,11 @@ sha2 = "0.10"
 subtle = "2.6"
 srt = { package = "wavey-srt", version = "0.1.0", features = ["async"], optional = true }
 raptorq-datagram-fec = { version = "0.1.6", git = "https://github.com/wavey-ai/raptor-fec.git", package = "raptorq-datagram-fec", default-features = false, optional = true }
-rist = { package = "wavey-rist", version = "0.1.0", features = ["tokio"], optional = true }
+rist = { package = "wavey-rist", version = "0.3.0", git = "https://github.com/wavey-ai/rist-rs.git", rev = "af79818ab4e8f56f8e94672347df026f71020d10", features = ["tokio"], optional = true }
 # rist-rs pin (main): rist-core and rist-mio must name
 # the same rev. Bump both lines together, then `cargo check` to update Cargo.lock.
-rist-core-pure = { package = "rist-core", git = "https://github.com/wavey-ai/rist-rs.git", rev = "7fb6a17d4aaeea1880ea4d64d06ef46de5297ee7", optional = true }
-rist-mio-pure = { package = "rist-mio", git = "https://github.com/wavey-ai/rist-rs.git", rev = "7fb6a17d4aaeea1880ea4d64d06ef46de5297ee7", optional = true }
+rist-core-pure = { package = "rist-core", version = "0.3.0", git = "https://github.com/wavey-ai/rist-rs.git", rev = "af79818ab4e8f56f8e94672347df026f71020d10", optional = true }
+rist-mio-pure = { package = "rist-mio", version = "0.3.0", git = "https://github.com/wavey-ai/rist-rs.git", rev = "af79818ab4e8f56f8e94672347df026f71020d10", optional = true }
 mio = { version = "1", features = ["os-poll"], optional = true }
 
 # WebRTC Edge WHEP (standalone, zero matchbox/smol) + legacy P2P WebRTC ingest

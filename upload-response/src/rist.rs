@@ -138,7 +138,7 @@ impl<A: RistAuth> RistIngest<A> {
                     result = receiver.recv() => {
                         match result {
                             Ok(Some(data)) => {
-                                let payload = data.payload();
+                                let payload = &data.payload.payload;
                                 pending.extend_from_slice(payload);
 
                                 // Write full slots
